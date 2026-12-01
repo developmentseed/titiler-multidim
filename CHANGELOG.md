@@ -4,6 +4,13 @@
 
 * nothing
 
+## [0.11.1](https://github.com/developmentseed/titiler-multidim/compare/v0.11.0...v0.11.1) (2026-12-01)
+
+
+### Bug Fixes
+
+* use memory from app settings and update value for deploy-dev  ([#233](https://github.com/developmentseed/titiler-multidim/issues/233)) ([0d06a65](https://github.com/developmentseed/titiler-multidim/commit/0d06a65828e5012409b627f6b45fcbaf8321a4be))
+
 ## [0.11.0](https://github.com/developmentseed/titiler-multidim/compare/v0.10.2...v0.11.0) (2026-10-20)
 
 
