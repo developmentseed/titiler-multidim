@@ -82,7 +82,12 @@ class AppSettings(BaseSettings):
     additional_env: dict = {}
     key: str = "*"
     timeout: int = 30
-    memory: int = 3009
+    memory: int = Field(
+        10240,
+        ge=128,
+        le=10240,
+        description="Lambda memory size in MB",
+    )
     telemetry_enabled: bool = False
     max_concurrent: int | None = None
     alarm_email: str | None = ""
