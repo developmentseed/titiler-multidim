@@ -22,6 +22,25 @@ uv run uvicorn titiler.multidim.main:app --reload
 
 To access the docs, visit <http://127.0.0.1:8000/api.html> or see a live example here: <https://staging.openveda.cloud/api/titiler-multidim/api.html>.
 
+When reading S3 datasets locally, set `AWS_DEFAULT_REGION` to the bucket's
+region (not only `AWS_REGION`). The check that decides whether a URL is a
+NetCDF file, a Zarr store, or an Icechunk repository takes its region from
+boto3, which reads `AWS_DEFAULT_REGION` and your AWS profile but not
+`AWS_REGION`. If the region is wrong, requests fail with a 500 error that says
+`Received redirect without LOCATION`.
+
+```bash
+AWS_REGION=us-west-2 AWS_DEFAULT_REGION=us-west-2 \
+  uv run uvicorn titiler.multidim.main:app --reload
+```
+
+Icechunk virtual chunks behind [NASA Earthdata access](#nasa-earthdata-access)
+can only be read from AWS `us-west-2`, because Earthdata's temporary S3
+credentials are region-locked. Outside `us-west-2`, for example on a laptop,
+the store opens and Earthdata login succeeds, but tile requests fail with
+`AccessDenied ... explicit deny in an identity-based policy`. To test those
+datasets, run the service on a machine in `us-west-2` or use a dev deployment.
+
 ## Mosaic requests
 
 Every Xarray data endpoint accepts one to twenty ordered `url` query values. Reuse the same `variable`, `group`, `decode_times`, and `sel` parameters for each source; no MosaicJSON or STAC manifest is needed. Overlapping valid pixels use the first URL by default (set `pixel_selection` to another supported rio-tiler strategy when needed).
