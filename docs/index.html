@@ -1,0 +1,333 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>titiler-multidim demo viewer</title>
+  <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" />
+  <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+  <style>
+    :root {
+      --bg: #ffffff; --fg: #1d2129; --muted: #5f6672; --border: #d9dde3;
+      --accent: #2463eb; --accent-bg: #eef3fe; --warn-bg: #fff6e0; --warn-fg: #7a5200;
+      --err-bg: #fdecec; --err-fg: #9b1c1c;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--fg); }
+    #app { display: flex; height: 100%; }
+    #panel { width: 340px; flex: none; overflow-y: auto; border-right: 1px solid var(--border); background: var(--bg); padding: 16px; }
+    #map { flex: 1; }
+    h1 { font-size: 17px; margin: 0 0 2px; }
+    .sub { color: var(--muted); font-size: 12px; margin-bottom: 14px; word-break: break-all; }
+    h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 18px 0 8px; }
+    .ds { display: block; border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; margin-bottom: 6px; cursor: pointer; }
+    .ds:hover { border-color: #aab3c0; }
+    .ds input { margin: 0 6px 0 0; }
+    .ds.active { border-color: var(--accent); background: var(--accent-bg); }
+    .ds.disabled { opacity: .55; cursor: not-allowed; }
+    .ds .name { font-weight: 600; }
+    .ds .meta { color: var(--muted); font-size: 12px; margin-left: 20px; }
+    .row { display: flex; gap: 6px; align-items: center; margin-bottom: 8px; }
+    input[type=datetime-local] { flex: 1; padding: 5px; font: inherit; border: 1px solid var(--border); border-radius: 6px; }
+    button { font: inherit; padding: 5px 9px; border: 1px solid var(--border); border-radius: 6px; background: #f6f7f9; cursor: pointer; }
+    button:hover { background: #eceef2; }
+    .hint { color: var(--muted); font-size: 12px; }
+    #legend img { width: 100%; height: 14px; display: block; border-radius: 3px; border: 1px solid var(--border); }
+    #legend .ticks { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); margin-top: 3px; }
+    .note { border-radius: 6px; padding: 8px 10px; font-size: 12px; margin-top: 10px; }
+    .note.warn { background: var(--warn-bg); color: var(--warn-fg); }
+    .note.err { background: var(--err-bg); color: var(--err-fg); }
+    #status { position: absolute; top: 10px; left: 50%; transform: translateX(-50%); background: rgba(29,33,41,.85); color: #fff; padding: 5px 12px; border-radius: 14px; font-size: 12px; pointer-events: none; display: none; }
+    .maplibregl-popup-content { font-size: 13px; }
+    .popup-val { font-weight: 600; font-size: 15px; }
+    label.inline { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; }
+    label.inline span { flex: 1; }
+    input[type=range] { flex: 1; }
+  </style>
+</head>
+<body>
+<div id="app">
+  <div id="panel">
+    <h1>titiler-multidim demo</h1>
+    <div class="sub" id="api-label"></div>
+
+    <h2>Dataset</h2>
+    <div id="datasets"></div>
+
+    <h2>Time (UTC)</h2>
+    <div class="row">
+      <button id="prev" title="Step back">◀</button>
+      <input type="datetime-local" id="time" step="60" />
+      <button id="next" title="Step forward">▶</button>
+    </div>
+    <div class="hint" id="time-hint"></div>
+
+    <h2>Display</h2>
+    <label class="inline">Opacity <input type="range" id="opacity" min="0" max="1" step="0.05" value="0.85" /></label>
+    <label class="inline" id="qa-row"><input type="checkbox" id="qa" checked /><span>Only good-quality pixels (<code>main_data_quality_flag==0</code>)</span></label>
+
+    <h2>Legend</h2>
+    <div id="legend"></div>
+
+    <div id="notes"></div>
+    <p class="hint" style="margin-top:16px">Click the map to read the value under the cursor.</p>
+  </div>
+  <div id="map"></div>
+  <div id="status"></div>
+</div>
+
+<script>
+// ---- configuration --------------------------------------------------------
+// Override the API with ?api=https://... in the page URL.
+const API = (new URLSearchParams(location.search).get("api") ||
+  "https://syonjbeb09.execute-api.us-west-2.amazonaws.com").replace(/\/$/, "");
+
+const HOUR = 3600e3, DAY = 24 * HOUR;
+const kelvin = (v) => `${v.toFixed(1)} K (${(v - 273.15).toFixed(1)} °C)`;
+const sci = (v) => v.toExponential(2);
+
+// Each entry: store url, variable, render params, time range/step, and initial view.
+const DATASETS = [
+  {
+    id: "tempo-no2",
+    name: "TEMPO NO₂ tropospheric column",
+    meta: "TEMPO L3 V04 · hourly daytime scans · North America",
+    url: "s3://us-west-2.opendata.source.coop/pangeo/tempo-virtual-icechunk/tempo/no2/v04",
+    variable: "vertical_column_troposphere",
+    units: "molecules/cm²",
+    rescale: [0, 2e16], colormap: "worldview_rainbow_4",
+    format: sci,
+    qaFilter: "main_data_quality_flag==0",
+    time: { start: "2023-08-02T15:00", end: "2026-10-14T20:00", step: HOUR, initial: "2026-08-24T18:00" },
+    timeHint: "Nearest scan is used; scans cover daytime hours only.",
+    view: { center: [-96, 38], zoom: 3.6 },
+  },
+  {
+    id: "gpm-imerg",
+    name: "GPM IMERG precipitation",
+    meta: "IMERG Final V07 half-hourly · global",
+    url: "s3://nasa-eodc-public/icechunk/gpmimerg_hh_07/",
+    variable: "precipitation",
+    units: "mm/hr",
+    rescale: [0, 15], colormap: "ylgnbu",
+    nodata: 0, // hide zero-rain pixels
+    format: (v) => `${v.toFixed(2)} mm/hr`,
+    time: { start: "1998-01-01T00:00", end: "2025-09-30T23:30", step: HOUR / 2, initial: "2024-09-27T03:00" },
+    timeHint: "Default is Hurricane Helene's landfall. Pixels with zero rain are transparent.",
+    view: { center: [-84, 30], zoom: 4 },
+  },
+  {
+    id: "mur-sst",
+    name: "MUR sea surface temperature",
+    meta: "GHRSST MUR L4 v4.1 (virtual) · daily · global",
+    url: "s3://nasa-eodc-public/icechunk/MUR-JPL-L4-GLOB-v4.1-virtual-v2-p2",
+    variable: "analysed_sst",
+    units: "K",
+    rescale: [271, 305], colormap: "thermal",
+    decodeTimes: true,
+    format: kelvin,
+    time: { start: "2024-06-02T09:00", end: "2026-11-22T09:00", step: DAY, initial: "2024-08-01T09:00" },
+    timeHint: "One analysis per day (09:00 UTC).",
+    view: { center: [-80, 28], zoom: 4 },
+  },
+  {
+    id: "nldas-tair",
+    name: "NLDAS-3 air temperature",
+    meta: "NLDAS-3 daily forcing · North America",
+    url: "s3://nasa-waterinsight/virtual-zarr-store/NLDAS-3-icechunk/",
+    variable: "Tair",
+    units: "K",
+    rescale: [250, 310], colormap: "rdylbu_r",
+    format: kelvin,
+    time: { start: "2001-01-02T00:00", end: "2024-01-01T00:00", step: DAY, initial: "2020-07-01T00:00" },
+    timeHint: "Daily values.",
+    view: { center: [-100, 42], zoom: 3.3 },
+  },
+];
+
+// ---- state ----------------------------------------------------------------
+let current = DATASETS[0];
+const timeInput = document.getElementById("time");
+const statusEl = document.getElementById("status");
+document.getElementById("api-label").textContent = API;
+
+// datetime-local values carry no zone; this app treats them as UTC.
+const toMs = (s) => Date.parse(s + ":00Z");
+const fromMs = (ms) => new Date(ms).toISOString().slice(0, 16);
+
+function tileParams(ds) {
+  const p = new URLSearchParams();
+  p.set("url", ds.url);
+  p.set("variable", ds.variable);
+  p.append("sel", `time=nearest::${timeInput.value}:00`);
+  p.set("rescale", ds.rescale.join(","));
+  p.set("colormap_name", ds.colormap);
+  if (ds.decodeTimes) p.set("decode_times", "true");
+  if (ds.nodata !== undefined) p.set("nodata", String(ds.nodata));
+  if (ds.qaFilter && document.getElementById("qa").checked) p.append("where", ds.qaFilter);
+  return p;
+}
+
+function pointParams(ds) {
+  const p = new URLSearchParams();
+  p.set("url", ds.url);
+  p.set("variable", ds.variable);
+  p.append("sel", `time=nearest::${timeInput.value}:00`);
+  if (ds.decodeTimes) p.set("decode_times", "true");
+  if (ds.qaFilter && document.getElementById("qa").checked) p.append("where", ds.qaFilter);
+  return p;
+}
+
+// ---- map ------------------------------------------------------------------
+const map = new maplibregl.Map({
+  container: "map",
+  style: {
+    version: 8,
+    sources: {
+      base: { type: "raster", tileSize: 256, maxzoom: 16, attribution: "Esri, HERE, Garmin, © OpenStreetMap contributors",
+        tiles: ["https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}"] },
+      labels: { type: "raster", tileSize: 256, maxzoom: 16,
+        tiles: ["https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Reference/MapServer/tile/{z}/{y}/{x}"] },
+    },
+    layers: [
+      { id: "base", type: "raster", source: "base" },
+      { id: "labels", type: "raster", source: "labels" },
+    ],
+  },
+  center: current.view.center,
+  zoom: current.view.zoom,
+  renderWorldCopies: false,
+});
+map.addControl(new maplibregl.NavigationControl(), "top-right");
+
+let tileErrors = 0;
+map.on("error", (e) => {
+  // tile failures surface here; count them instead of spamming the console
+  if (e.sourceId === "data") { tileErrors++; renderNotes(); }
+});
+map.on("dataloading", (e) => { if (e.sourceId === "data") showStatus("Loading tiles…"); });
+map.on("idle", () => showStatus(null));
+
+function showStatus(text) {
+  statusEl.style.display = text ? "block" : "none";
+  if (text) statusEl.textContent = text;
+}
+
+function updateLayer() {
+  if (map.getLayer("data")) map.removeLayer("data");
+  if (map.getSource("data")) map.removeSource("data");
+  tileErrors = 0;
+  renderNotes();
+  if (!current.url) return;
+  map.addSource("data", {
+    type: "raster", tileSize: 256,
+    tiles: [`${API}/tiles/WebMercatorQuad/{z}/{x}/{y}.png?${tileParams(current)}`],
+  });
+  map.addLayer({ id: "data", type: "raster", source: "data",
+    paint: { "raster-opacity": +document.getElementById("opacity").value, "raster-fade-duration": 0 } },
+    "labels");
+}
+
+// ---- panel ----------------------------------------------------------------
+function renderDatasets() {
+  const el = document.getElementById("datasets");
+  el.innerHTML = "";
+  for (const ds of DATASETS) {
+    const disabled = !ds.url;
+    const label = document.createElement("label");
+    label.className = "ds" + (ds === current ? " active" : "") + (disabled ? " disabled" : "");
+    label.innerHTML = `<input type="radio" name="ds" ${ds === current ? "checked" : ""} ${disabled ? "disabled" : ""}>` +
+      `<span class="name"></span><div class="meta"></div>`;
+    label.querySelector(".name").textContent = ds.name;
+    label.querySelector(".meta").textContent = disabled ? ds.disabledReason : `${ds.meta} · ${ds.variable}`;
+    if (!disabled) label.querySelector("input").addEventListener("change", () => selectDataset(ds));
+    el.appendChild(label);
+  }
+}
+
+function renderLegend() {
+  const el = document.getElementById("legend");
+  const ds = current;
+  const fmt = (v) => (Math.abs(v) >= 1e5 ? v.toExponential(1) : String(v));
+  el.innerHTML = `<div class="hint" style="margin-bottom:4px"></div><img alt="colormap ${ds.colormap}">` +
+    `<div class="ticks"><span>${fmt(ds.rescale[0])}</span><span>${fmt(ds.rescale[1])}</span></div>`;
+  el.querySelector(".hint").textContent = `${ds.variable} (${ds.units}) · ${ds.colormap}`;
+  el.querySelector("img").src = `${API}/colorMaps/${ds.colormap}?f=png&orientation=horizontal&width=256&height=14`;
+}
+
+function renderNotes() {
+  const el = document.getElementById("notes");
+  el.innerHTML = "";
+  const add = (kind, text) => {
+    const d = document.createElement("div");
+    d.className = `note ${kind}`;
+    d.textContent = text;
+    el.appendChild(d);
+  };
+  if (current.note) add(current.note.kind, current.note.text);
+  if (tileErrors) add("err", `${tileErrors} tile request(s) failed. Click the map to see the API's error message.`);
+}
+
+function selectDataset(ds) {
+  current = ds;
+  const t = ds.time;
+  timeInput.min = t.start;
+  timeInput.max = t.end;
+  timeInput.value = t.initial;
+  document.getElementById("time-hint").textContent =
+    `${t.start.slice(0, 10)} → ${t.end.slice(0, 10)}. ${ds.timeHint || ""}`;
+  document.getElementById("qa-row").style.display = ds.qaFilter ? "flex" : "none";
+  renderDatasets();
+  renderLegend();
+  map.jumpTo(ds.view);
+  updateLayer();
+  history.replaceState(null, "", `#${ds.id}`);
+}
+
+function step(dir) {
+  const t = current.time;
+  const ms = Math.min(Math.max(toMs(timeInput.value) + dir * t.step, toMs(t.start)), toMs(t.end));
+  timeInput.value = fromMs(ms);
+  updateLayer();
+}
+
+document.getElementById("prev").onclick = () => step(-1);
+document.getElementById("next").onclick = () => step(1);
+timeInput.addEventListener("change", updateLayer);
+document.getElementById("qa").addEventListener("change", updateLayer);
+document.getElementById("opacity").addEventListener("input", (e) => {
+  if (map.getLayer("data")) map.setPaintProperty("data", "raster-opacity", +e.target.value);
+});
+
+// ---- click-to-inspect -----------------------------------------------------
+map.on("click", async (e) => {
+  if (!current.url) return;
+  const { lng, lat } = e.lngLat;
+  const popup = new maplibregl.Popup().setLngLat(e.lngLat).setHTML("Loading…").addTo(map);
+  try {
+    const r = await fetch(`${API}/point/${lng.toFixed(4)},${lat.toFixed(4)}?${pointParams(current)}`);
+    const body = await r.json();
+    if (!r.ok) throw new Error(body.detail ? JSON.stringify(body.detail) : r.statusText);
+    const v = body.values?.[0];
+    const valueText = v === null || v === undefined || Number.isNaN(v) ? "no data" : current.format(v);
+    const when = (body.band_descriptions?.[0] || "").slice(0, 19).replace("T", " ");
+    popup.setHTML(`<div class="popup-val"></div><div class="hint"></div>`);
+    const root = popup.getElement();
+    root.querySelector(".popup-val").textContent = valueText;
+    root.querySelector(".hint").textContent = `${lat.toFixed(3)}, ${lng.toFixed(3)} · ${when} UTC`;
+  } catch (err) {
+    popup.setHTML(`<div class="note err"></div>`);
+    popup.getElement().querySelector(".note").textContent = `Error: ${err.message}`;
+  }
+});
+
+// ---- start ----------------------------------------------------------------
+const datasetFromHash = () => DATASETS.find((d) => d.id === location.hash.slice(1) && d.url);
+map.on("load", () => selectDataset(datasetFromHash() || DATASETS[0]));
+window.addEventListener("hashchange", () => {
+  const ds = datasetFromHash();
+  if (ds && ds !== current) selectDataset(ds);
+});
+</script>
+</body>
+</html>
