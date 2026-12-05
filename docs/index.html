@@ -117,19 +117,6 @@ const DATASETS = [
     view: { center: [-84, 30], zoom: 4 },
   },
   {
-    id: "naqfc-o3",
-    name: "NAQFC ozone (ozcon)",
-    meta: "NOAA Air Quality Forecast Capability",
-    url: null, // TODO: set the NAQFC icechunk store URL
-    variable: "ozcon",
-    units: "ppb",
-    rescale: [0, 200], colormap: "naqfc_o3",
-    format: (v) => `${v.toFixed(1)} ppb`,
-    time: { start: "2024-01-01T00:00", end: "2026-12-01T00:00", step: HOUR, initial: "2025-07-01T18:00" },
-    disabledReason: "Store URL not set yet.",
-    view: { center: [-96, 38], zoom: 3.6 },
-  },
-  {
     id: "mur-sst",
     name: "MUR sea surface temperature",
     meta: "GHRSST MUR L4 v4.1 (virtual) · daily · global",
