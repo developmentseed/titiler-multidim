@@ -114,7 +114,6 @@ const DATASETS = [
     format: (v) => `${v.toFixed(2)} mm/hr`,
     time: { start: "1998-01-01T00:00", end: "2025-09-30T23:30", step: HOUR / 2, initial: "2024-09-27T03:00" },
     timeHint: "Default is Hurricane Helene's landfall. Pixels with zero rain are transparent.",
-    note: { kind: "warn", text: "Needs the GES DISC earthdata grant (s3://gesdisc-cumulus-prod-protected/GPM_L3/GPM_3IMERGHH.07/) in the deployment's TITILER_MULTIDIM_AUTHORIZED_CHUNK_ACCESS. Tiles fail until it is redeployed with it." },
     view: { center: [-84, 30], zoom: 4 },
   },
   {
