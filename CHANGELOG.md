@@ -4,6 +4,13 @@
 
 * nothing
 
+## [0.12.0](https://github.com/developmentseed/titiler-multidim/compare/v0.11.1...v0.12.0) (2026-12-06)
+
+
+### Features
+
+* add gpm imerg to dev deployment access ([#239](https://github.com/developmentseed/titiler-multidim/issues/239)) ([37c78e8](https://github.com/developmentseed/titiler-multidim/commit/37c78e87c322a4d51e5cd8128897eda7da92371a))
+
 ## [0.11.1](https://github.com/developmentseed/titiler-multidim/compare/v0.11.0...v0.11.1) (2026-12-01)
 
 
