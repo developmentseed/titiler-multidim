@@ -12,10 +12,11 @@ from titiler.multidim import colormaps
 
 @pytest.mark.parametrize("spec", colormaps.SPECS.values(), ids=colormaps.SPECS.keys())
 def test_file_follows_schema(spec):
+    assert isinstance(spec["title"], str)
     assert isinstance(spec["source"], str)
     assert urlparse(spec["reference"]).scheme == "https"
     assert isinstance(spec.get("notes", ""), str)
-    keys = set(spec) - {"source", "reference", "notes"}
+    keys = set(spec) - {"title", "source", "reference", "notes"}
     if "stops" in spec:
         assert keys == {"stops"}
         assert all(re.fullmatch(r"#[0-9A-Fa-f]{6}", c) for c in spec["stops"].values())
@@ -66,12 +67,38 @@ def test_interpolation_points_increase(points):
     assert out_of_order == []
 
 
-@pytest.mark.parametrize("name", ["worldview_rainbow_4", "naqfc_o3", "naqfc_pm25"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "worldview_rainbow_4",
+        "naqfc_o3",
+        "naqfc_pm25",
+    ],
+)
 def test_api_lists_and_serves_custom_colormap(app, name):
     listed = {c["id"] for c in app.get("/colorMaps").json()["colormaps"]}
 
     assert name in listed
     assert app.get(f"/colorMaps/{name}").status_code == 200
+
+
+def test_custom_colormap_ids_are_url_safe():
+    assert all(re.fullmatch(r"[a-z0-9_]+", name) for name in colormaps.SPECS)
+
+
+def test_api_lists_custom_colormap_titles(app):
+    listed = app.get("/colorMaps").json()["colormaps"]
+    titles = {c["id"]: c.get("title") for c in listed}
+
+    assert {name: titles[name] for name in colormaps.TITLES} == colormaps.TITLES
+    assert "title" not in next(c for c in listed if c["id"] == "viridis")
+
+
+def test_colormap_list_html_still_renders(app):
+    response = app.get("/colorMaps", params={"f": "html"})
+
+    assert response.status_code == 200
+    assert "naqfc_o3" in response.text
 
 
 def test_tile_renders_with_custom_colormap(app):

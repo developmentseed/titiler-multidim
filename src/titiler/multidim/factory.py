@@ -3,13 +3,15 @@
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import wraps
 from typing import Annotated, Any, Literal
 from urllib.parse import unquote, urlencode, urlsplit, urlunsplit
 
 import jinja2
 import numpy as np
-from attrs import define
+from attrs import define, field
 from fastapi import Depends, HTTPException, Path, Query
+from fastapi.routing import APIRoute
 from geojson_pydantic.features import Feature
 from rio_tiler.constants import WGS84_CRS
 from rio_tiler.models import Info
@@ -24,7 +26,8 @@ from titiler.core.dependencies import (
 )
 from titiler.core.errors import BadRequestError
 from titiler.core.models.mapbox import TileJSON
-from titiler.core.models.responses import InfoGeoJSON, Point
+from titiler.core.factory import ColorMapFactory
+from titiler.core.models.responses import ColorMapList, InfoGeoJSON, Point
 from titiler.core.resources.enums import ImageType
 from titiler.core.resources.responses import GeoJSONResponse, JSONResponse
 from titiler.core.utils import bounds_to_geometry
@@ -504,3 +507,51 @@ class XarrayMosaicTilerFactory(MosaicTilerFactory):
                 context={"request": request},
                 media_type="text/html",
             )
+
+
+@define(kw_only=True)
+class TitledColorMapFactory(ColorMapFactory):
+    """ColorMapFactory whose ``/colorMaps`` list gives each colormap's ``title``.
+
+    titiler's ``ColorMapRef`` model has an optional ``title``, but the stock
+    factory never fills it. Colormap ids stay URL-safe (they are path and query
+    parameters); ``title`` is the human-readable name for display, e.g. in a
+    client's colormap picker. Colormaps missing from ``titles`` get none.
+    """
+
+    titles: dict[str, str] = field(factory=dict)
+
+    def register_routes(self):
+        """Register the stock routes, then wrap the list route to add titles."""
+        super().register_routes()
+
+        index, route = next(
+            (i, r)
+            for i, r in enumerate(self.router.routes)
+            if isinstance(r, APIRoute) and r.name == "available_colormaps"
+        )
+        stock_endpoint = route.endpoint
+
+        @wraps(stock_endpoint)
+        def available_colormaps(*args, **kwargs):
+            response = stock_endpoint(*args, **kwargs)
+            if isinstance(response, ColorMapList):
+                for colormap in response.colormaps:
+                    colormap.title = self.titles.get(colormap.id)
+            return response
+
+        # A route's handler is built from its endpoint when the route is
+        # created, so replace the route rather than its endpoint.
+        self.router.routes.pop(index)
+        self.router.add_api_route(
+            route.path,
+            available_colormaps,
+            methods=list(route.methods),
+            name=route.name,
+            response_model=route.response_model,
+            response_model_exclude_none=route.response_model_exclude_none,
+            summary=route.summary,
+            operation_id=route.operation_id,
+            responses=route.responses,
+        )
+        self.router.routes.insert(index, self.router.routes.pop())

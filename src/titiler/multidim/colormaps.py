@@ -1,8 +1,9 @@
 """Custom colormaps, registered alongside rio-tiler's built-ins.
 
-Every ``cmap_data/<name>.json`` file is registered as colormap ``<name>``. Each
-file has a ``source``, a ``reference`` URL for it, optional ``notes`` on its
-limits, and either:
+Every ``cmap_data/<name>.json`` file is registered as colormap ``<name>``, a
+URL-safe id. Each file has a human-readable ``title`` (returned alongside the id
+by ``/colorMaps``), a ``source``, a ``reference`` URL for it, optional ``notes``
+on its limits, and either:
 
 - ``stops``: data values mapped to ``#rrggbb`` colors, or
 - ``ramp`` and ``breakpoints``: another file's name, and data values mapped to
@@ -71,5 +72,7 @@ SPECS: dict[str, Any] = {
     for path in (files(__package__) / "cmap_data").iterdir()
     if path.name.endswith(".json")
 }
+
+TITLES: dict[str, str] = {name: spec["title"] for name, spec in SPECS.items()}
 
 cmap = default_cmap.register({name: _build(s, SPECS) for name, s in SPECS.items()})
