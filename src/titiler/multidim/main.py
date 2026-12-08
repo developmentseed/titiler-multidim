@@ -20,7 +20,7 @@ from starlette.responses import JSONResponse
 from starlette.templating import Jinja2Templates
 from titiler.core.dependencies import create_colormap_dependency
 from titiler.core.errors import DEFAULT_STATUS_CODES, add_exception_handlers
-from titiler.core.factory import AlgorithmFactory, ColorMapFactory, TMSFactory
+from titiler.core.factory import AlgorithmFactory, TMSFactory
 from titiler.core.middleware import (
     CacheControlMiddleware,
     LoggerMiddleware,
@@ -33,9 +33,9 @@ from titiler.mosaic.errors import MOSAIC_STATUS_CODES
 from titiler.xarray.extensions import DatasetMetadataExtension, ValidateExtension
 
 from titiler.multidim import __version__ as titiler_version
-from titiler.multidim.colormaps import cmap
+from titiler.multidim.colormaps import TITLES, cmap
 from titiler.multidim.extensions import open_metadata_dataset
-from titiler.multidim.factory import XarrayMosaicTilerFactory
+from titiler.multidim.factory import TitledColorMapFactory, XarrayMosaicTilerFactory
 from titiler.multidim.reader import WhereConditionError
 from titiler.multidim.settings import ApiSettings
 
@@ -113,7 +113,9 @@ TITILER_CONFORMS_TO.update(algorithms.conforms_to)
 
 ###############################################################################
 # Colormaps endpoints
-cmaps = ColorMapFactory(supported_colormaps=cmap, templates=templates)
+cmaps = TitledColorMapFactory(
+    supported_colormaps=cmap, titles=TITLES, templates=templates
+)
 app.include_router(
     cmaps.router,
     tags=["ColorMaps"],
