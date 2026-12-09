@@ -27,7 +27,6 @@ LIMITS = Limits(
     max_time_steps=100_000,
     max_features=20,
     deadline_seconds=None,
-    workers=4,
 )
 
 BOX = {
@@ -111,34 +110,40 @@ def test_core_matches_reference(weighted):
     assert len(result.labels) == 5
 
 
-def test_worker_count_does_not_change_results(gappy_zarr):
-    """Chunks reduced in any order and concurrency give identical results."""
+def test_block_size_does_not_change_results(gappy_zarr, chunk_reads):
+    """Reading in many small blocks gives identical results and the same reads."""
     geoms = [
         BOX,
         {**BOX, "coordinates": [[[100, -5], [120, -5], [120, 5], [100, 5], [100, -5]]]},
     ]
-    one = Limits(**{**LIMITS.__dict__, "workers": 1})
-    many = Limits(**{**LIMITS.__dict__, "workers": 8})
     a = zonal_timeseries(
-        DatasetSpec(gappy_zarr, "v"), geoms, TimeSelection(), limits=one
+        DatasetSpec(gappy_zarr, "v"), geoms, TimeSelection(), limits=LIMITS
     )
+    one_block_reads = sorted(chunk_reads)
+    chunk_reads.clear()
+    # room for one storage time chunk (3 steps) of both windows at a time
+    small = Limits(**{**LIMITS.__dict__, "max_memory_bytes": 60_000})
     b = zonal_timeseries(
-        DatasetSpec(gappy_zarr, "v"), geoms, TimeSelection(), limits=many
+        DatasetSpec(gappy_zarr, "v"), geoms, TimeSelection(), limits=small
     )
+    assert a.plan.blocks == 1 and b.plan.blocks == 4
+    # blocks follow storage time chunks, so no chunk is fetched twice
+    assert sorted(chunk_reads) == one_block_reads
     for za, zb in zip(a.zones, b.zones):
         for sa, sb in zip(za.stats, zb.stats):
             for k in sa:
-                assert sa[k] == pytest.approx(sb[k])
+                assert sa[k] == pytest.approx(sb[k], nan_ok=True)
 
 
-def test_chunk_limit(gappy_zarr):
-    """A store whose single chunk does not fit the memory limit is rejected."""
-    # chunks are 3 x 10 x 40 float64 = 9600 bytes, needing ~77 KB each
-    limits = Limits(**{**LIMITS.__dict__, "max_memory_bytes": 50_000})
-    with pytest.raises(TimeseriesBudgetExceeded, match="storage chunks are"):
+def test_chunk_limit(gappy_zarr, chunk_reads):
+    """A request whose single time chunk does not fit the memory limit is rejected."""
+    # 3 steps per chunk over BOX's window need ~28 KB
+    limits = Limits(**{**LIMITS.__dict__, "max_memory_bytes": 20_000})
+    with pytest.raises(TimeseriesBudgetExceeded, match="time steps per chunk"):
         zonal_timeseries(
             DatasetSpec(gappy_zarr, "v"), [BOX], TimeSelection(), limits=limits
         )
+    assert chunk_reads == []
 
 
 def test_nan_gaps_counted(gappy_zarr):
@@ -236,27 +241,6 @@ def test_budget_rejects_before_reading(gappy_zarr, chunk_reads):
             DatasetSpec(gappy_zarr, "v"), [BOX], TimeSelection(), limits=limits
         )
     assert chunk_reads == []
-
-
-def test_memory_limit_reduces_concurrency(gappy_zarr, monkeypatch):
-    """When fewer chunks fit than there are workers, concurrency is reduced."""
-    import dask
-
-    seen = []
-    original = dask.config.set
-
-    def spy(*args, **kwargs):
-        if "num_workers" in kwargs:
-            seen.append(kwargs["num_workers"])
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(dask.config, "set", spy)
-    # room for two 9600-byte chunks at 8x, with 4 workers configured
-    limits = Limits(**{**LIMITS.__dict__, "max_memory_bytes": 2 * 9600 * 8})
-    zonal_timeseries(
-        DatasetSpec(gappy_zarr, "v"), [BOX], TimeSelection(), limits=limits
-    )
-    assert seen == [2]
 
 
 def test_deadline():
@@ -390,22 +374,8 @@ def test_rest_errors(app):
     assert r.status_code == 400
 
 
-def test_where_lazy_matches_tile_masking():
-    """The time series' Dask where= gives the same pixels and encoding as tiles'."""
-    from titiler.multidim.reader import XarrayReader
-
-    kwargs: dict = {"variable": "CDD0", "sel": ["time=3"], "where": ["FROST_DAYS>0.5"]}
-    with (
-        XarrayReader(ZARR, **kwargs) as tiles,
-        XarrayReader(ZARR, storage_chunks=True, **kwargs) as series,
-    ):
-        assert series.input.chunks is not None
-        np.testing.assert_array_equal(tiles.input.values, series.input.values)
-        np.testing.assert_equal(series.input.encoding, tiles.input.encoding)
-
-
 # --------------------------------------------------------------------------
-# Time selection and pooling (xarray label indexing, lazy period groups)
+# Time selection and pooling (xarray label indexing, period groups)
 
 
 def _small_store(tmp_path, name, times):

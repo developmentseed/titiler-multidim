@@ -5,29 +5,28 @@ selected time step of a (time, y, x) variable. Front ends (``POST
 /timeseries/statistics``) only translate their request into these
 arguments and the result into their response format.
 
-The computation is plain xarray on Dask arrays whose chunks are the store's
-own chunks (`XarrayReader(storage_chunks=True)`):
+The computation is plain numpy over windows read through the same lazy
+`XarrayReader` the tile endpoints use (so `where=` masking is the tiles'
+`_MaskedArray`):
 
-* Each geometry is reprojected once to the grid's CRS and masked with
-  rioxarray on the native grid: ``clip_box`` (lazy) narrows to the
-  geometry's bounds, then ``clip`` rasterizes the geometry onto a 2D
-  template of that window and crops to the cells it covers. Data is never
-  reprojected or resampled, and no full-grid mask is ever built.
+* Each geometry is reprojected once to the grid's CRS and rasterized with
+  rasterio onto the window of cells its bounds overlap, then cropped to the
+  cells it covers. Data is never reprojected or resampled, and no full-grid
+  mask is ever built.
+* Geometries whose storage chunks overlap are grouped, and each group's
+  bounding window is read once per block of time steps, so a storage chunk
+  shared by several geometries is fetched once. One windowed read lets
+  Zarr/Icechunk fetch all of its chunks concurrently.
+* Before anything is read, the storage chunks the request touches are
+  counted, and requests over ``max_read_bytes`` are rejected. Time steps
+  are read in blocks aligned to the storage time chunks (so no chunk is
+  fetched twice), sized to fit ``max_memory_bytes``; the next block is
+  read while the current one is reduced. The deadline is checked between
+  blocks.
 * Per time step, each geometry reduces to sufficient statistics (weighted
-  sums, min, max, valid counts). All geometries are computed in one
-  ``dask.compute``, so a storage chunk shared by several geometries is
-  fetched once.
-* Before anything is computed, the storage chunks the request touches are
-  counted, and requests over ``max_read_bytes`` are rejected without
-  reading data. Concurrency is reduced until the chunks being processed at
-  once fit ``max_memory_bytes``; a store whose single chunk does not fit is
-  rejected.
-* Time selection and temporal aggregation are part of the same lazy graph:
-  steps are selected by label on the time coordinate (no data read), and
-  day/month/year pooling groups the sufficient statistics by period label,
-  so a monthly mean is the exact pooled mean over all valid pixels in the
-  month, not a mean of daily means. Everything is computed in one
-  ``dask.compute``.
+  sums, min, max, valid counts). Day/month/year pooling sums those by
+  period label, so a monthly mean is the exact pooled mean over all valid
+  pixels in the month, not a mean of daily means.
 """
 
 from __future__ import annotations
@@ -37,22 +36,19 @@ import itertools
 import logging
 import math
 import time
-import warnings
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from typing import Any, Iterator, Literal, Mapping, Sequence
 
-import dask
 import numpy as np
 import xarray as xr
-from dask.callbacks import Callback
 from rasterio.crs import CRS
 from rasterio.features import bounds as geometry_bounds
+from rasterio.features import geometry_mask
 from rasterio.warp import transform_geom
-from rioxarray.exceptions import (
-    MissingSpatialDimensionError,
-    NoDataInBounds,
-    OneDimensionalRaster,
-)
+from rasterio.windows import Window
+from rasterio.windows import transform as window_transform
+from rioxarray.exceptions import MissingSpatialDimensionError, OneDimensionalRaster
 from titiler.xarray.io import X_DIM_NAMES, Y_DIM_NAMES
 
 from titiler.multidim.reader import WhereConditionError, XarrayReader, parse_where
@@ -73,10 +69,11 @@ logger = logging.getLogger(__name__)
 
 WGS84 = CRS.from_epsg(4326)
 POLYGONAL = ("Polygon", "MultiPolygon")
-# Peak memory of one task per byte of decoded storage chunk (float64
-# promotion plus the weighted-sum temporaries). Measured at 7.3x on
-# single-chunk float32 stores of 100 and 200 MiB; see the PR.
-MEMORY_PER_CHUNK_BYTE = 8
+# Estimated peak memory per window cell per time step: the block being
+# reduced and the one being prefetched (up to 8 bytes each, as read), the
+# float64 copy of a geometry's window and the reduction temporaries.
+# An estimate, not a measurement; Zarr's transient decoded chunks are extra.
+MEMORY_PER_CELL = 48
 
 Coverage = Literal["center", "touched", "none"]
 
@@ -90,6 +87,7 @@ STAT_NAMES = (
     "masked_pixels",
     "valid_percent",
 )
+_SUMS = ("w", "w2", "s1", "s2", "valid")
 
 
 @dataclass(frozen=True)
@@ -130,7 +128,6 @@ class Limits:
     max_time_steps: int
     max_features: int
     deadline_seconds: float | None
-    workers: int = 4
 
     @classmethod
     def from_settings(cls, settings: Any) -> "Limits":
@@ -141,7 +138,6 @@ class Limits:
             max_time_steps=settings.timeseries_max_time_steps,
             max_features=settings.timeseries_max_features,
             deadline_seconds=settings.timeseries_deadline_seconds or None,
-            workers=settings.timeseries_workers,
         )
 
 
@@ -154,6 +150,7 @@ class ReadPlan:
     chunk_bytes: int
     chunk_shape: dict[str, int]
     contiguous: bool
+    blocks: int = 0
 
     @property
     def bytes(self) -> int:
@@ -168,6 +165,7 @@ class ReadPlan:
             "estimated_bytes": self.bytes,
             "chunk_shape": self.chunk_shape,
             "contiguous_storage": self.contiguous,
+            "blocks": self.blocks,
         }
 
 
@@ -216,10 +214,21 @@ class _Zone:
     rows: slice = slice(0, 0)
     cols: slice = slice(0, 0)
     mask: np.ndarray | None = None  # (rows, cols) bool
+    weights: np.ndarray | None = None  # (rows,) per-row cell weight
+
+
+def _overlap(coords: np.ndarray, half: float, lo: float, hi: float) -> slice | None:
+    """Cells (by center coordinate) whose extent overlaps [lo, hi]."""
+    idx = np.flatnonzero((coords + half >= lo) & (coords - half <= hi))
+    return slice(int(idx[0]), int(idx[-1]) + 1) if idx.size else None
 
 
 def _zone(
-    geom: Mapping[str, Any], index: int, da: xr.DataArray, all_touched: bool
+    geom: Mapping[str, Any],
+    index: int,
+    da: xr.DataArray,
+    all_touched: bool,
+    area_weighted: bool,
 ) -> _Zone:
     """Mask one EPSG:4326 geometry onto the grid of `da` (no data read)."""
     if geom.get("type") not in POLYGONAL:
@@ -227,32 +236,52 @@ def _zone(
             f"geometry #{index} is a {geom.get('type')}; zonal statistics "
             "need a Polygon or MultiPolygon"
         )
-    # reproject once; clip_box and clip then work in the grid's CRS
+    # reproject the geometry once, never the data
     crs = da.rio.crs
     native = geom if crs == WGS84 else transform_geom(WGS84, crs, geom)
+    ydim, xdim = _spatial_dims(da)
     try:
-        window = da.rio.clip_box(*geometry_bounds(native), auto_expand=True)
-    except (NoDataInBounds, OneDimensionalRaster):
+        xres, yres = da.rio.resolution()
+        transform = da.rio.transform()
+    except OneDimensionalRaster:
+        return _Zone("none")
+    minx, miny, maxx, maxy = geometry_bounds(native)
+    rows = _overlap(da[ydim].values, abs(yres) / 2, miny, maxy)
+    cols = _overlap(da[xdim].values, abs(xres) / 2, minx, maxx)
+    if rows is None or cols is None:
         return _Zone("none")
 
-    # rasterize onto one 2D slice of the window, never the full grid;
-    # copy(data=...) keeps the y/x coords and the CRS and reads nothing
-    template = window[0].copy(data=np.ones(window.shape[-2:], dtype="float32"))
-    ydim, xdim = _spatial_dims(da)
+    # rasterize onto the window around the geometry, never the full grid
+    window = Window(
+        cols.start, rows.start, cols.stop - cols.start, rows.stop - rows.start
+    )
+    shape = (window.height, window.width)
     for touched in (True,) if all_touched else (False, True):
-        try:
-            # drop=True crops to the cells used, and raises if there are none
-            clipped = template.rio.clip([native], all_touched=touched)
-        except NoDataInBounds:
+        mask = geometry_mask(
+            [native],
+            out_shape=shape,
+            transform=window_transform(window, transform),
+            all_touched=touched,
+            invert=True,
+        )
+        if not mask.any():
             continue
-        # locate the cropped window in `da`
-        r0 = da.get_index(ydim).get_loc(clipped[ydim].values[0])
-        c0 = da.get_index(xdim).get_loc(clipped[xdim].values[0])
+        # crop to the cells used
+        r = np.flatnonzero(mask.any(axis=1))
+        c = np.flatnonzero(mask.any(axis=0))
+        r0, r1 = rows.start + r[0], rows.start + r[-1] + 1
+        lat = da[ydim].values[r0:r1].astype("float64")
+        weights = (
+            np.cos(np.deg2rad(lat))
+            if area_weighted and crs.is_geographic
+            else np.ones_like(lat)
+        )
         return _Zone(
             coverage="touched" if touched else "center",
-            rows=slice(r0, r0 + clipped.sizes[ydim]),
-            cols=slice(c0, c0 + clipped.sizes[xdim]),
-            mask=clipped.notnull().values,
+            rows=slice(int(r0), int(r1)),
+            cols=slice(int(cols.start + c[0]), int(cols.start + c[-1] + 1)),
+            mask=mask[r[0] : r[-1] + 1, c[0] : c[-1] + 1],
+            weights=weights,
         )
     return _Zone("none")
 
@@ -274,30 +303,29 @@ class _ChunkGrid:
         encoding = src.encoding
         preferred = encoding.get("preferred_chunks") or {}
         sizes = encoding.get("chunks") or encoding.get("chunksizes")
+        # contiguous storage reads exactly the requested hyperslab: count
+        # single elements
         self.contiguous = not preferred and not sizes
-        if self.contiguous:
-            # no storage chunks: reads are the Dask chunks chunk_like_storage made
-            shape = dict(zip(src.dims, src.data.chunksize))
-        else:
-            shape = {
-                d: preferred.get(d) or (sizes[i] if sizes else 1)
-                for i, d in enumerate(src.dims)
-            }
+        shape = {
+            d: 1 if self.contiguous else preferred.get(d) or (sizes[i] if sizes else 1)
+            for i, d in enumerate(src.dims)
+        }
         self.chunk_shape = {str(d): max(1, int(s)) for d, s in shape.items()}
         # a chunk is fetched whole, including dims fixed by `sel`
         itemsize = np.dtype(encoding.get("dtype", src.dtype)).itemsize
         self.chunk_bytes = math.prod(self.chunk_shape.values()) * itemsize
-        # what one chunk occupies once decoded, for the memory limit
-        self.decoded_chunk_bytes = math.prod(src.data.chunksize) * src.dtype.itemsize
 
-        tdim = str(da.dims[0])
-        ydim, xdim = _spatial_dims(da)
+        self.tdim = str(da.dims[0])
+        self.ydim, self.xdim = _spatial_dims(da)
         y_src, x_src = _source_spatial_dims(src)
         self.ids = {
             dim: self._axis_ids(ds, da, dim, src_dim)
-            for dim, src_dim in ((tdim, tdim), (ydim, y_src), (xdim, x_src))
+            for dim, src_dim in (
+                (self.tdim, self.tdim),
+                (self.ydim, y_src),
+                (self.xdim, x_src),
+            )
         }
-        self.ydim, self.xdim = ydim, xdim
 
     def _axis_ids(self, ds, da, dim: str, src_dim: str | None) -> np.ndarray:
         n = da.sizes[dim]
@@ -319,17 +347,15 @@ class _ChunkGrid:
             return np.arange(n)
         return positions // self.chunk_shape[src_dim]
 
-    def chunks_touched(
-        self, tdim: str, t_positions: np.ndarray, zones: list[_Zone]
-    ) -> int:
-        """Distinct storage chunks; chunks shared by geometries are fetched once."""
-        spatial: set[tuple[int, int]] = set()
-        for z in zones:
-            if z.coverage != "none":
-                ys = np.unique(self.ids[self.ydim][z.rows])
-                xs = np.unique(self.ids[self.xdim][z.cols])
-                spatial.update(itertools.product(ys.tolist(), xs.tolist()))
-        return np.unique(self.ids[tdim][t_positions]).size * len(spatial)
+    def spatial_chunks(self, rows: slice, cols: slice) -> set[tuple[int, int]]:
+        """Storage chunk (y, x) ids under a window of `da`."""
+        ys = np.unique(self.ids[self.ydim][rows]).tolist()
+        xs = np.unique(self.ids[self.xdim][cols]).tolist()
+        return set(itertools.product(ys, xs))
+
+    def time_chunks(self, t_positions: np.ndarray) -> np.ndarray:
+        """Storage time-chunk id of each selected step."""
+        return self.ids[self.tdim][t_positions]
 
 
 def _source_spatial_dims(src: xr.DataArray) -> tuple[str | None, str | None]:
@@ -347,75 +373,146 @@ def _source_spatial_dims(src: xr.DataArray) -> tuple[str | None, str | None]:
         )
 
 
+@dataclass
+class _Cluster:
+    """Geometries read together: one window covering all of their windows."""
+
+    zones: list[_Zone]
+    chunks: set[tuple[int, int]]
+    rows: slice = field(init=False)
+    cols: slice = field(init=False)
+
+    def __post_init__(self):
+        """Bounding window of the member zones."""
+        self.rows = slice(
+            min(z.rows.start for z in self.zones), max(z.rows.stop for z in self.zones)
+        )
+        self.cols = slice(
+            min(z.cols.start for z in self.zones), max(z.cols.stop for z in self.zones)
+        )
+
+    @property
+    def cells(self) -> int:
+        """Cells in the window, per time step."""
+        return (self.rows.stop - self.rows.start) * (self.cols.stop - self.cols.start)
+
+
+def _clusters(zones: list[_Zone], grid: _ChunkGrid) -> list[_Cluster]:
+    """Group geometries that share storage chunks, so each chunk is read once.
+
+    Geometries with no chunk in common are read separately, so far-apart
+    geometries do not read everything between them.
+    """
+    groups = [([z], grid.spatial_chunks(z.rows, z.cols)) for z in zones]
+    merged = True
+    while merged:
+        merged = False
+        for i, j in itertools.combinations(range(len(groups)), 2):
+            if groups[i][1] & groups[j][1]:
+                zi, ci = groups[i]
+                zj, cj = groups.pop(j)
+                groups[i] = (zi + zj, ci | cj)
+                merged = True
+                break
+    clusters = [_Cluster(zs, set()) for zs, _ in groups]
+    for cl in clusters:
+        # the bounding window may cover chunks between the geometries
+        cl.chunks = grid.spatial_chunks(cl.rows, cl.cols)
+    return clusters
+
+
+def _blocks(time_chunks: np.ndarray, max_steps: int) -> list[slice]:
+    """Split selected steps into blocks of whole storage time chunks.
+
+    Each block holds at most `max_steps` steps unless one chunk's steps alone
+    exceed it (the caller rejects that case first). A storage chunk never
+    spans two blocks, so it is fetched once.
+    """
+    starts = np.flatnonzero(np.diff(time_chunks)) + 1
+    bounds = [0, *starts.tolist(), time_chunks.size]
+    blocks: list[slice] = []
+    begin = 0
+    for prev, end in itertools.pairwise(bounds):
+        if end - begin > max_steps and prev > begin:
+            blocks.append(slice(begin, prev))
+            begin = prev
+    blocks.append(slice(begin, time_chunks.size))
+    return blocks
+
+
 # --------------------------------------------------------------------------
 # Statistics
 
 
-def _sufficient_stats(
-    da: xr.DataArray, zone: _Zone, tsel: Any, area_weighted: bool
-) -> xr.Dataset:
-    """Lazy per-time-step sums, extremes and counts for one geometry."""
-    assert zone.mask is not None
-    tdim = da.dims[0]
-    spatial = _spatial_dims(da)
-    ydim, xdim = spatial
-    window = da.isel({tdim: tsel, ydim: zone.rows, xdim: zone.cols})
-    data = window.where(xr.DataArray(zone.mask, dims=spatial))
-    nodata = da.rio.nodata
+def _reduce(
+    block: np.ndarray,
+    zone: _Zone,
+    cluster: _Cluster,
+    nodata: float | None,
+) -> dict[str, np.ndarray]:
+    """Per-time-step sums, extremes and counts for one geometry in one block."""
+    assert zone.mask is not None and zone.weights is not None
+    r0 = zone.rows.start - cluster.rows.start
+    c0 = zone.cols.start - cluster.cols.start
+    h, w = zone.mask.shape
+    v = block[:, r0 : r0 + h, c0 : c0 + w].astype("float64")  # a copy
+    valid = np.isfinite(v) & zone.mask
     if nodata is not None and not np.isnan(nodata):
-        data = data.where(data != nodata)
-
-    if area_weighted and da.rio.crs.is_geographic:
-        weights = np.cos(np.deg2rad(window[ydim].astype("float64")))
-    else:
-        weights = xr.ones_like(window[ydim], dtype="float64")
-    valid = data.notnull()
-    w = weights.where(valid)
-    return xr.Dataset(
-        {
-            "w": w.sum(spatial),
-            "w2": (w * w).sum(spatial),
-            "s1": (data * weights).sum(spatial),
-            "s2": (data * data * weights).sum(spatial),
-            "min": data.min(spatial),
-            "max": data.max(spatial),
-            "valid": valid.sum(spatial),
-        }
-    )
+        valid &= v != nodata
+    any_valid = valid.any(axis=(1, 2))
+    vmin = np.where(valid, v, np.inf).min(axis=(1, 2))
+    vmax = np.where(valid, v, -np.inf).max(axis=(1, 2))
+    v[~valid] = 0.0
+    wv = valid * zone.weights[:, None]  # (t, h, w) cell weights, 0 if invalid
+    return {
+        "w": wv.sum(axis=(1, 2)),
+        "w2": np.einsum("thw,h->t", wv, zone.weights),
+        "s1": np.einsum("thw,thw->t", v, wv),
+        "s2": np.einsum("thw,thw,thw->t", v, v, wv),
+        "min": np.where(any_valid, vmin, np.nan),
+        "max": np.where(any_valid, vmax, np.nan),
+        "valid": valid.sum(axis=(1, 2)),
+    }
 
 
 def _final_stats(
-    stats: xr.Dataset, labels: xr.DataArray | None, total_cells: int
-) -> xr.Dataset:
-    """Lazy final statistics, pooled by period label when `labels` is given."""
-    steps: int | xr.DataArray
-    if labels is None:
-        sums, steps = stats, 1
-        vmin, vmax = stats["min"], stats["max"]
+    acc: dict[str, np.ndarray],
+    groups: np.ndarray | None,
+    n_labels: int,
+    total_cells: int,
+) -> dict[str, np.ndarray]:
+    """Final statistics, pooled by period when `groups` (label index per step) is given."""
+    steps: int | np.ndarray
+    if groups is None:
+        sums = {k: acc[k] for k in _SUMS}
+        vmin, vmax, steps = acc["min"], acc["max"], 1
     else:
-        grouped = stats.groupby(labels)
-        sums = grouped.sum()
-        steps = grouped.count()["valid"]  # time steps per period
-        vmin, vmax = grouped.min()["min"], grouped.max()["max"]
+        sums = {k: np.bincount(groups, acc[k], n_labels) for k in _SUMS}
+        steps = np.bincount(groups, minlength=n_labels)
+        # fmin/fmax skip NaN (steps with no valid pixel)
+        vmin = np.full(n_labels, np.nan)
+        vmax = np.full(n_labels, np.nan)
+        np.fmin.at(vmin, groups, acc["min"])
+        np.fmax.at(vmax, groups, acc["max"])
 
-    w, valid = sums["w"], sums["valid"]
+    w, valid = sums["w"], sums["valid"].astype("int64")
     has_data = (valid > 0) & (w > 0)
-    mean = (sums["s1"] / w).where(has_data)
-    var = (sums["s2"] / w - mean**2).clip(min=0)
-    denom = w**2 - sums["w2"]  # reliability-weights correction for `sd`
-    total = total_cells * steps
-    return xr.Dataset(
-        {
+    with np.errstate(divide="ignore", invalid="ignore"):
+        mean = np.where(has_data, sums["s1"] / w, np.nan)
+        var = np.clip(sums["s2"] / w - mean**2, 0, None)
+        denom = w**2 - sums["w2"]  # reliability-weights correction for `sd`
+        sd = np.sqrt(np.where(denom > 0, var * w**2 / denom, np.nan))
+        total = total_cells * steps
+        return {
             "mean": mean,
             "std": np.sqrt(var),  # population, like numpy and rio-tiler
-            "sd": np.sqrt(var * w**2 / denom.where(denom > 0)),
-            "min": vmin.where(has_data),
-            "max": vmax.where(has_data),
+            "sd": sd,
+            "min": np.where(has_data, vmin, np.nan),
+            "max": np.where(has_data, vmax, np.nan),
             "valid_pixels": valid,
             "masked_pixels": total - valid,
-            "valid_percent": (100 * valid / total).round(2),
+            "valid_percent": np.round(100 * valid / total, 2),
         }
-    )
 
 
 def _rows(columns: Mapping[str, Any]) -> list[dict[str, float | int | None]]:
@@ -434,47 +531,29 @@ def _rows(columns: Mapping[str, Any]) -> list[dict[str, float | int | None]]:
     return rows
 
 
-class _Deadline(Callback):
-    """Abort a Dask computation, between tasks, once the deadline passes."""
-
-    def __init__(self, deadline: float, seconds: float):
-        super().__init__()
-        self.deadline, self.seconds, self.done = deadline, seconds, 0
-
-    def _pretask(self, key, dsk, state):
-        if time.monotonic() > self.deadline:
-            raise TimeseriesDeadlineExceeded(
-                f"stopped after {self.done} tasks ({self.seconds:.0f} s limit); "
-                "use a shorter time range or a smaller area"
-            )
-
-    def _posttask(self, key, result, dsk, state, id):
-        self.done += 1
-
-
 # --------------------------------------------------------------------------
 # Entry point
 
 
-def _open(
-    spec: DatasetSpec, limits: Limits, reader_cls: type[XarrayReader]
-) -> XarrayReader:
+def _open(spec: DatasetSpec, reader_cls: type[XarrayReader]) -> XarrayReader:
     try:
-        # contiguous variables get Dask "auto" chunks small enough that every
-        # worker can hold one
-        chunk_size = limits.max_memory_bytes // (MEMORY_PER_CHUNK_BYTE * limits.workers)
-        with dask.config.set({"array.chunk-size": max(chunk_size, 1)}):
-            return reader_cls(
-                spec.url,
-                variable=spec.variable,
-                group=spec.group,
-                decode_times=spec.decode_times,
-                sel=list(spec.sel) if spec.sel else None,
-                where=list(spec.where),
-                storage_chunks=True,
-            )
+        return reader_cls(
+            spec.url,
+            variable=spec.variable,
+            group=spec.group,
+            decode_times=spec.decode_times,
+            sel=list(spec.sel) if spec.sel else None,
+            where=list(spec.where),
+        )
     except (KeyError, AssertionError, ValueError, WhereConditionError) as e:
         raise TimeseriesInputError(f"cannot read {spec.variable!r}: {e}") from e
+
+
+def _index(positions: np.ndarray) -> slice | np.ndarray:
+    """A slice when positions are consecutive (cheaper for every backend)."""
+    if positions[-1] - positions[0] + 1 == positions.size:
+        return slice(int(positions[0]), int(positions[-1]) + 1)
+    return positions
 
 
 def zonal_timeseries(  # noqa: C901
@@ -499,7 +578,7 @@ def zonal_timeseries(  # noqa: C901
         period: Optional calendar aggregation (day, month, year).
         options: Pixel assignment and weighting.
         dry_run: Return the read plan without reading data (and without
-            enforcing the read budget).
+            enforcing the budgets).
         reader_cls: Reader used to open the dataset; the app's XarrayReader,
             so URL handling, icechunk and `where=` match the tile endpoints.
 
@@ -524,7 +603,7 @@ def zonal_timeseries(  # noqa: C901
         )
 
     with _timed("open dataset", url=dataset.url, variable=dataset.variable):
-        reader = _open(dataset, limits, reader_cls)
+        reader = _open(dataset, reader_cls)
     with reader:
         da = reader.input
         if da.ndim != 3:
@@ -534,6 +613,7 @@ def zonal_timeseries(  # noqa: C901
                 "dimension (use sel= to fix the others, not the time dimension)"
             )
         tdim = str(da.dims[0])
+        ydim, xdim = _spatial_dims(da)
 
         with _timed("resolve time selection"):
             t_positions = resolve_time_positions(da[tdim], time_selection)
@@ -546,47 +626,62 @@ def zonal_timeseries(  # noqa: C901
             )
         with _timed("time labels", steps=t_positions.size, period=period):
             t_coord = da[tdim][t_positions]
-            group_labels: xr.DataArray | None = None
+            groups: np.ndarray | None = None
             if period:
-                group_labels = period_labels(t_coord, period)
-                labels = np.unique(group_labels.values).tolist()  # groupby's order
+                period_values = period_labels(t_coord, period).values
+                unique, groups = np.unique(period_values, return_inverse=True)
+                labels = unique.tolist()
             else:
                 labels = time_labels(t_coord.values)
 
         with _timed("rasterize geometries", geometries=len(geometries)):
             zones = [
-                _zone(g, i, da, options.all_touched) for i, g in enumerate(geometries)
+                _zone(g, i, da, options.all_touched, options.area_weighted)
+                for i, g in enumerate(geometries)
             ]
-        if all(z.coverage == "none" for z in zones):
+        active = [z for z in zones if z.coverage != "none"]
+        if not active:
             raise TimeseriesInputError("no geometry intersects the dataset")
 
         with _timed("read plan"):
             grid = _ChunkGrid(reader.ds, dataset.variable, da)
+            clusters = _clusters(active, grid)
+            time_chunks = grid.time_chunks(t_positions)
             where_vars = {c.variable for c in parse_where(dataset.where)} - {
                 dataset.variable
             }
+            # memory per selected step: every cluster window, plus the
+            # `where=` condition variables read alongside
+            step_bytes = (
+                sum(cl.cells for cl in clusters)
+                * MEMORY_PER_CELL
+                * (1 + len(where_vars))
+            )
+            max_steps = max(limits.max_memory_bytes // step_bytes, 1)
+            blocks = _blocks(time_chunks, max_steps)
             plan = ReadPlan(
                 time_steps=int(t_positions.size),
                 # `where=` reads each condition variable's chunks too
-                chunks=grid.chunks_touched(tdim, t_positions, zones)
+                chunks=np.unique(time_chunks).size
+                * len(set().union(*(cl.chunks for cl in clusters)))
                 * (1 + len(where_vars)),
                 chunk_bytes=grid.chunk_bytes,
                 chunk_shape=grid.chunk_shape,
                 contiguous=grid.contiguous,
+                blocks=len(blocks),
             )
         logger.info("timeseries plan: %s", plan.summary())
         if dry_run:
             return ZonalTimeseries(labels=labels, zones=[], plan=plan)
 
-        # as many concurrent chunks as fit in the memory budget
-        task_bytes = grid.decoded_chunk_bytes * MEMORY_PER_CHUNK_BYTE
-        workers = min(limits.workers, limits.max_memory_bytes // task_bytes)
-        if workers < 1:
+        largest = max(b.stop - b.start for b in blocks)
+        if largest * step_bytes > limits.max_memory_bytes:
             raise TimeseriesBudgetExceeded(
-                f"this dataset's storage chunks are {_human(grid.decoded_chunk_bytes)} "
-                f"each (shape {grid.chunk_shape}); processing one needs about "
-                f"{_human(task_bytes)}, more than the "
-                f"{_human(limits.max_memory_bytes)} memory limit"
+                f"this dataset stores {largest} time steps per chunk "
+                f"(chunk shape {grid.chunk_shape}); reading one chunk's steps "
+                f"for this area needs about {_human(largest * step_bytes)}, "
+                f"more than the {_human(limits.max_memory_bytes)} memory limit. "
+                "Use a smaller area."
             )
         if plan.bytes > limits.max_read_bytes:
             raise TimeseriesBudgetExceeded(
@@ -597,52 +692,49 @@ def zonal_timeseries(  # noqa: C901
                 "steps per chunk are expensive to read as long time series."
             )
 
-        contiguous_t = t_positions[-1] - t_positions[0] + 1 == t_positions.size
-        tsel = (
-            slice(int(t_positions[0]), int(t_positions[-1]) + 1)
-            if contiguous_t
-            else t_positions
-        )
-        active = [z for z in zones if z.coverage != "none"]
-        with _timed("build graph", zones=len(active)):
-            lazy = [
-                _final_stats(
-                    _sufficient_stats(da, z, tsel, options.area_weighted),
-                    group_labels,
-                    int(z.mask.sum()),  # type: ignore[union-attr]
-                )
-                for z in active
+        def read(block: slice) -> list[np.ndarray]:
+            tsel = _index(t_positions[block])
+            return [
+                np.asarray(da.isel({tdim: tsel, ydim: cl.rows, xdim: cl.cols}).values)
+                for cl in clusters
             ]
-            arrays = [final[k] for final in lazy for k in STAT_NAMES]
 
-        deadline = (
-            _Deadline(started + limits.deadline_seconds, limits.deadline_seconds)
-            if limits.deadline_seconds
-            else contextlib.nullcontext()
-        )
-        with (
-            _timed(
-                "compute",
-                workers=workers,
-                chunks=plan.chunks,
-                estimated=_human(plan.bytes),
-            ),
-            deadline,
-            dask.config.set(scheduler="threads", num_workers=workers),
-            warnings.catch_warnings(),
+        n = int(t_positions.size)
+        acc = {id(z): {k: np.empty(n) for k in (*_SUMS, "min", "max")} for z in active}
+        nodata = da.rio.nodata
+
+        def check_deadline(done: int) -> None:
+            """Checked before each block's read starts."""
+            seconds = limits.deadline_seconds
+            if seconds and time.monotonic() > started + seconds:
+                raise TimeseriesDeadlineExceeded(
+                    f"stopped after {done} of {len(blocks)} blocks "
+                    f"({seconds:.0f} s limit); use a shorter time range or a "
+                    "smaller area"
+                )
+
+        with _timed(
+            "read and reduce",
+            blocks=len(blocks),
+            chunks=plan.chunks,
+            estimated=_human(plan.bytes),
         ):
-            # all-NaN steps are expected (gaps); _finalize handles them
-            warnings.filterwarnings("ignore", "All-NaN", RuntimeWarning)
-            # Each statistic is passed as its own DataArray: computing whole
-            # Datasets in one call fails Dask's graph optimization
-            # ("Missing dependency ... where-...") with dask 2026.8.0 and
-            # xarray 2026.9.0. One call still merges all graphs, so a storage
-            # chunk shared by several geometries is fetched once.
-            flat = dask.compute(*arrays)
-            n = len(STAT_NAMES)
-            computed = iter(
-                dict(zip(STAT_NAMES, flat[i : i + n])) for i in range(0, len(flat), n)
-            )
+            # read the next block while this one is reduced
+            pool = ThreadPoolExecutor(max_workers=1)
+            try:
+                check_deadline(0)
+                pending = pool.submit(read, blocks[0])
+                for i, block in enumerate(blocks):
+                    windows = pending.result()
+                    if i + 1 < len(blocks):
+                        check_deadline(i + 1)
+                        pending = pool.submit(read, blocks[i + 1])
+                    for cl, window in zip(clusters, windows, strict=True):
+                        for z in cl.zones:
+                            for k, v in _reduce(window, z, cl, nodata).items():
+                                acc[id(z)][k][block] = v
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
 
     with _timed("collect results", labels=len(labels)):
         results = []
@@ -652,7 +744,11 @@ def zonal_timeseries(  # noqa: C901
                 empty.update(valid_pixels=0, masked_pixels=0, valid_percent=0.0)
                 results.append(ZoneResult("none", [dict(empty) for _ in labels]))
             else:
-                results.append(ZoneResult(zone.coverage, _rows(next(computed))))
+                assert zone.mask is not None
+                final = _final_stats(
+                    acc[id(zone)], groups, len(labels), int(zone.mask.sum())
+                )
+                results.append(ZoneResult(zone.coverage, _rows(final)))
 
     logger.info(
         "timeseries done: %s in %.2f s", _human(plan.bytes), time.monotonic() - started

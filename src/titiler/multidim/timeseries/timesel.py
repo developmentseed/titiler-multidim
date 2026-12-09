@@ -101,8 +101,8 @@ def resolve_time_positions(coord: xr.DataArray, selection: TimeSelection) -> np.
     """Return the sorted, unique positions of the selected steps along `coord`.
 
     Selection runs on a light positions array that shares the time
-    coordinate, so it reads no data; the caller applies the positions to the
-    Dask-backed variable lazily.
+    coordinate, so it reads no data; the caller reads the variable at these
+    positions.
     """
     dim = str(coord.dims[0])
     positions = xr.DataArray(
@@ -140,7 +140,7 @@ def time_labels(values: np.ndarray) -> list[str]:
 
 
 def period_labels(coord: xr.DataArray, period: Period) -> xr.DataArray:
-    """The calendar period of each time step, for grouping lazy statistics.
+    """The calendar period of each time step, for pooling statistics.
 
     Computed from the coordinate alone (no data). Labels sort
     chronologically, so grouping by them keeps time order, and only periods

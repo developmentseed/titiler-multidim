@@ -32,13 +32,12 @@ class ApiSettings(BaseSettings):
     # benchmarks against real stores: the default is sized for the 30 s
     # Lambda timeout.
     timeseries_max_read_bytes: int = 1024**3
-    # Memory the computation may use. Each chunk being processed needs about
-    # 8x its decoded size; concurrency is reduced to fit, and a store whose
-    # single chunk does not fit is rejected. Default leaves headroom on the
-    # 3009 MB Lambda.
+    # Memory the computation may use. Time steps are read in blocks of
+    # whole storage time chunks sized to fit; a request whose single time
+    # chunk does not fit for its area is rejected. Default leaves headroom
+    # on the 3009 MB Lambda. Read concurrency within a block is Zarr's
+    # (zarr config ``async.concurrency``).
     timeseries_max_memory_bytes: int = 1536 * 1024**2
-    # Most Dask threads reading and reducing chunks concurrently
-    timeseries_workers: int = 4
     timeseries_max_time_steps: int = 100_000
     timeseries_max_features: int = 20
     # Stop between blocks after this many seconds, returning 504 with a
