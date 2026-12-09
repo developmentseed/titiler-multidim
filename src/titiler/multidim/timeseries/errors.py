@@ -1,18 +1,16 @@
 """Errors raised by the zonal time series core.
 
-The core raises these and nothing HTTP-specific; each front end maps them
-to its own error format (FastAPI ``detail`` for REST, openEO error objects
-for ``/openeo``) with the same status codes.
+The core raises these and nothing HTTP-specific; the front end maps them
+to its own error format (FastAPI ``detail`` for REST).
 """
 
 from starlette import status
 
 
 class TimeseriesError(Exception):
-    """Base class; `status_code` is the HTTP status both front ends use."""
+    """Base class; `status_code` is the HTTP status the front end uses."""
 
     status_code: int = status.HTTP_400_BAD_REQUEST
-    openeo_code: str = "ProcessParameterInvalid"
 
 
 class TimeseriesInputError(TimeseriesError):
@@ -26,8 +24,6 @@ class TimeseriesBudgetExceeded(TimeseriesError):
     on the client side (smaller area, fewer time steps).
     """
 
-    openeo_code = "PayloadTooLarge"
-
 
 class TimeseriesDeadlineExceeded(TimeseriesError):
     """The read ran past the configured deadline and was abandoned.
@@ -38,4 +34,3 @@ class TimeseriesDeadlineExceeded(TimeseriesError):
     """
 
     status_code = status.HTTP_504_GATEWAY_TIMEOUT
-    openeo_code = "Timeout"

@@ -1,10 +1,9 @@
 """Zonal time series core.
 
 One function, `zonal_timeseries`, computes area-based statistics for every
-selected time step of a (time, y, x) variable. Both ``POST
-/timeseries/statistics`` and openEO's ``aggregate_spatial`` call it; they
-only translate their request into these arguments and the result into
-their response format.
+selected time step of a (time, y, x) variable. Front ends (``POST
+/timeseries/statistics``) only translate their request into these
+arguments and the result into their response format.
 
 The computation is plain xarray on Dask arrays whose chunks are the store's
 own chunks (`XarrayReader(storage_chunks=True)`):

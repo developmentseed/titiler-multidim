@@ -1,4 +1,4 @@
-"""Tests for zonal time series: the shared core and both front ends."""
+"""Tests for zonal time series: the core and the REST front end."""
 
 import numpy as np
 import pandas as pd
@@ -35,62 +35,6 @@ BOX = {
     "coordinates": [[[-10, -5], [20, -5], [20, 30], [-10, 30], [-10, -5]]],
 }
 FEATURE = {"type": "Feature", "properties": {"name": "box"}, "geometry": BOX}
-
-
-def _mean_reducer(process_id="mean"):
-    return {
-        "process_graph": {
-            "r": {
-                "process_id": process_id,
-                "arguments": {"data": {"from_parameter": "data"}},
-                "result": True,
-            }
-        }
-    }
-
-
-def _graph(url, variable, geometries, reducer="mean", extent=None, period=None):
-    nodes = {
-        "load": {
-            "process_id": "load_url",
-            "arguments": {
-                "url": url,
-                "format": "NetCDF" if url.endswith(".nc") else "Zarr",
-                "options": {"variable": variable},
-            },
-        }
-    }
-    last = "load"
-    if extent:
-        nodes["ft"] = {
-            "process_id": "filter_temporal",
-            "arguments": {"data": {"from_node": last}, "extent": extent},
-        }
-        last = "ft"
-    if period:
-        nodes["atp"] = {
-            "process_id": "aggregate_temporal_period",
-            "arguments": {
-                "data": {"from_node": last},
-                "period": period,
-                "reducer": _mean_reducer(),
-            },
-        }
-        last = "atp"
-    nodes["agg"] = {
-        "process_id": "aggregate_spatial",
-        "arguments": {
-            "data": {"from_node": last},
-            "geometries": geometries,
-            "reducer": _mean_reducer(reducer),
-        },
-    }
-    nodes["save"] = {
-        "process_id": "save_result",
-        "arguments": {"data": {"from_node": "agg"}, "format": "JSON"},
-        "result": True,
-    }
-    return {"process": {"process_graph": nodes}}
 
 
 def _reference(path, variable, weighted):
@@ -390,7 +334,7 @@ def test_input_errors():
 
 
 # --------------------------------------------------------------------------
-# Front ends
+# REST front end
 
 
 def test_rest_unweighted_matches_existing_statistics(app):
@@ -410,64 +354,6 @@ def test_rest_unweighted_matches_existing_statistics(app):
         ).json()["properties"]["statistics"]["b1"]
         assert stats["b1"]["mean"] == pytest.approx(single["mean"])
         assert stats["b1"]["count"] == single["count"]
-
-
-@pytest.mark.parametrize(
-    "reducer,stat",
-    [
-        ("mean", "mean"),
-        ("min", "min"),
-        ("max", "max"),
-        ("sd", "sd"),
-        ("count", "valid_pixels"),
-    ],
-)
-def test_openeo_matches_rest(app, reducer, stat):
-    """Both front ends return the same numbers for the same request."""
-    rest = app.post(
-        "/timeseries/statistics",
-        params={"url": NETCDF, "variable": "data"},
-        json=FEATURE,
-    ).json()
-    oeo = app.post("/openeo/result", json=_graph(NETCDF, "data", FEATURE, reducer))
-    assert oeo.status_code == 200, oeo.text
-    values = oeo.json()["features"][0]["properties"]["values"]
-    assert values.keys() == rest["properties"]["statistics"].keys()
-    for label, value in values.items():
-        assert value == rest["properties"]["statistics"][label]["b1"][stat]
-
-
-def test_openeo_time_filter_end_is_exclusive(app):
-    """filter_temporal excludes its end; time_range includes it."""
-    rest = app.post(
-        "/timeseries/statistics",
-        params={
-            "url": NETCDF,
-            "variable": "data",
-            "time_range": "2020-01-02/2020-01-03",
-        },
-        json=FEATURE,
-    ).json()["properties"]["statistics"]
-    oeo = app.post(
-        "/openeo/result",
-        json=_graph(NETCDF, "data", FEATURE, extent=["2020-01-02", "2020-01-04"]),
-    ).json()["features"][0]["properties"]["values"]
-    assert list(oeo) == list(rest) == ["2020-01-02T00:00:00", "2020-01-03T00:00:00"]
-
-
-def test_openeo_monthly_matches_rest(app):
-    """aggregate_temporal_period equals temporal_resolution."""
-    rest = app.post(
-        "/timeseries/statistics",
-        params={"url": NETCDF, "variable": "data", "temporal_resolution": "month"},
-        json=FEATURE,
-    ).json()["properties"]["statistics"]
-    oeo = app.post(
-        "/openeo/result", json=_graph(NETCDF, "data", FEATURE, period="month")
-    ).json()
-    assert oeo["features"][0]["properties"]["values"] == {
-        "2020-01": rest["2020-01"]["b1"]["mean"]
-    }
 
 
 def test_rest_feature_collection_and_dry_run(app):
@@ -502,35 +388,6 @@ def test_rest_errors(app):
         json=FEATURE,
     )
     assert r.status_code == 400
-
-
-def test_openeo_errors(app):
-    """openEO errors use openEO's code/message format."""
-    graph = _graph(NETCDF, "data", FEATURE, reducer="median")
-    r = app.post("/openeo/result", json=graph)
-    assert r.status_code == 400 and r.json()["code"] == "ProcessParameterInvalid"
-
-    graph = _graph(NETCDF, "data", FEATURE)
-    graph["process"]["process_graph"]["load"]["process_id"] = "load_collection"
-    r = app.post("/openeo/result", json=graph)
-    assert r.json()["code"] == "ProcessUnsupported"
-
-    graph = _graph(NETCDF, "data", FEATURE, reducer="min", period="month")
-    r = app.post("/openeo/result", json=graph)
-    assert r.status_code == 400 and "mean" in r.json()["message"]
-
-    graph = _graph(NETCDF, "data", FEATURE, extent=["2030-01-01", None])
-    r = app.post("/openeo/result", json=graph)
-    assert r.status_code == 400 and "no time steps" in r.json()["message"]
-
-
-def test_openeo_discovery(app):
-    """Capabilities and process discovery."""
-    caps = app.get("/openeo/").json()
-    assert caps["api_version"] == "1.2.0"
-    assert {"path": "/result", "methods": ["POST"]} in caps["endpoints"]
-    ids = {p["id"] for p in app.get("/openeo/processes").json()["processes"]}
-    assert {"load_url", "aggregate_spatial", "save_result", "mean"} <= ids
 
 
 def test_where_lazy_matches_tile_masking():
@@ -584,28 +441,15 @@ def test_inclusive_end_covers_the_whole_last_day(tmp_path):
     )
     assert len(inclusive.labels) == 96
     assert inclusive.labels[-1] == "2020-01-04T23:00:00"
-    # openEO's exclusive end is an instant: everything before Jan 4 00:00
-    exclusive = zonal_timeseries(
-        DatasetSpec(path, "v"),
-        [SQUARE],
-        TimeSelection(start="2020-01-01", end="2020-01-04", end_inclusive=False),
-        limits=LIMITS,
-    )
-    assert len(exclusive.labels) == 72
-    assert exclusive.labels[-1] == "2020-01-03T23:00:00"
 
 
 def test_utc_bounds(tmp_path):
-    """Bounds with an explicit offset ("Z", as openEO clients send) are UTC."""
+    """Bounds with an explicit offset ("Z" or "+01:00") are UTC."""
     path = _small_store(
         tmp_path, "hourly.zarr", pd.date_range("2020-01-01", periods=120, freq="h")
     )
     for selection in (
-        TimeSelection(
-            start="2020-01-02T00:00:00Z",
-            end="2020-01-03T00:00:00Z",
-            end_inclusive=False,
-        ),
+        TimeSelection(start="2020-01-02T00:00:00Z", end="2020-01-02T23:00:00Z"),
         TimeSelection(start="2020-01-02T01:00:00+01:00", end="2020-01-02T23:00:00Z"),
     ):
         result = zonal_timeseries(
@@ -628,7 +472,7 @@ def test_periods_only_where_steps_are_selected(gappy_zarr):
 
 
 def test_noleap_calendar(tmp_path):
-    """cftime coordinates: ranges, exclusive end, nearest steps and monthly pooling."""
+    """cftime coordinates: ranges, nearest steps and monthly pooling."""
     times = xr.date_range(
         "2001-02-20", periods=20, freq="D", calendar="noleap", use_cftime=True
     )
@@ -646,13 +490,6 @@ def test_noleap_calendar(tmp_path):
         "2001-02-28T00:00:00",
         "2001-03-01T00:00:00",
     ]
-    exclusive = zonal_timeseries(
-        spec,
-        [SQUARE],
-        TimeSelection(start="2001-02-27", end="2001-03-01", end_inclusive=False),
-        limits=LIMITS,
-    )
-    assert exclusive.labels == ["2001-02-27T00:00:00", "2001-02-28T00:00:00"]
     nearest = zonal_timeseries(
         spec, [SQUARE], TimeSelection(steps=["2001-02-27T13:00"]), limits=LIMITS
     )

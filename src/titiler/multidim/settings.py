@@ -26,7 +26,7 @@ class ApiSettings(BaseSettings):
     # any. Matching rules live in factory.DatasetPathParams
     allowed_url_prefixes: Annotated[list[str], NoDecode] = []
 
-    # Zonal time series budgets (/timeseries/statistics and /openeo/result).
+    # Zonal time series budgets (/timeseries/statistics).
     # Estimated decompressed bytes of storage chunks one request may read;
     # checked against the read plan before any data is read. Tune from
     # benchmarks against real stores: the default is sized for the 30 s

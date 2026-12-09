@@ -1,13 +1,11 @@
 """Time selection and period labels for zonal time series.
 
-Both front ends (``/timeseries/statistics`` and ``/openeo/result``) express
-time as a `TimeSelection` and group steps with the same `Period` names.
-Selection uses xarray's own label indexing, so ranges follow the same
-partial-string rules as the tile endpoints' ``sel=time=...``: an inclusive
-end of ``2020-01-04`` includes all of that day. openEO's ``filter_temporal``
-excludes its end instant, so that bound (and nearest-step matching on cftime
-and integer coordinates, where xarray cannot compare strings) is parsed into
-the coordinate's own type.
+Front ends express time as a `TimeSelection` and group steps with `Period`
+names. Selection uses xarray's own label indexing, so ranges follow the same
+partial-string rules as the tile endpoints' ``sel=time=...``: an end of
+``2020-01-04`` includes all of that day. For nearest-step matching on cftime
+and integer coordinates, where xarray cannot compare strings, labels are
+parsed into the coordinate's own type.
 """
 
 from __future__ import annotations
@@ -23,7 +21,7 @@ from titiler.multidim.timeseries.errors import TimeseriesInputError
 
 Period = Literal["day", "month", "year"]
 
-# strftime formats; these are also openEO's aggregate_temporal_period labels
+# strftime formats for period labels
 PERIOD_LABEL_FORMATS: dict[str, str] = {
     "day": "%Y-%m-%d",
     "month": "%Y-%m",
@@ -37,16 +35,14 @@ class TimeSelection:
 
     Attributes:
         start: Lower bound (inclusive), or None for unbounded.
-        end: Upper bound, or None for unbounded.
-        end_inclusive: Whether `end` is included (as a partial date: all of
-            ``2020-01-04``) or excluded (as an instant: before midnight).
+        end: Upper bound (inclusive, as a partial date: all of
+            ``2020-01-04``), or None for unbounded.
         steps: Specific time steps, matched to the nearest available step.
             Mutually exclusive with start/end.
     """
 
     start: str | None = None
     end: str | None = None
-    end_inclusive: bool = True
     steps: Sequence[str] | None = field(default=None)
 
     def __post_init__(self):
@@ -121,13 +117,14 @@ def resolve_time_positions(coord: xr.DataArray, selection: TimeSelection) -> np.
             labels = [_parse_label(index, s) for s in selection.steps]
             return np.unique(positions.sel({dim: labels}, method="nearest").values)
 
-        end = selection.end if selection.end_inclusive else None
         selected = positions.sel(
-            {dim: slice(_range_bound(index, selection.start), _range_bound(index, end))}
+            {
+                dim: slice(
+                    _range_bound(index, selection.start),
+                    _range_bound(index, selection.end),
+                )
+            }
         )
-        if selection.end is not None and not selection.end_inclusive:
-            before = selected[dim].values < _parse_label(index, selection.end)
-            selected = selected.isel({dim: before})
     except (KeyError, ValueError, TypeError) as e:
         raise TimeseriesInputError(f"invalid time selection: {e}") from e
     return selected.values
