@@ -39,7 +39,7 @@ import math
 import time
 import warnings
 from dataclasses import dataclass
-from typing import Any, Literal, Mapping, Sequence
+from typing import Any, Iterator, Literal, Mapping, Sequence
 
 import dask
 import numpy as np
@@ -186,6 +186,17 @@ class ZonalTimeseries:
     labels: list[str]
     zones: list[ZoneResult]
     plan: ReadPlan
+
+
+@contextlib.contextmanager
+def _timed(step: str, **context: Any) -> Iterator[None]:
+    """Log how long `step` took, with optional context, at INFO."""
+    t0 = time.perf_counter()
+    try:
+        yield
+    finally:
+        extra = "".join(f" {k}={v}" for k, v in context.items())
+        logger.info("timeseries %s: %.3f s%s", step, time.perf_counter() - t0, extra)
 
 
 def _spatial_dims(da: xr.DataArray) -> tuple[str, str]:
@@ -497,6 +508,14 @@ def zonal_timeseries(  # noqa: C901
         TimeseriesDeadlineExceeded.
     """
     started = time.monotonic()
+    logger.info(
+        "timeseries start: url=%s variable=%s geometries=%d period=%s dry_run=%s",
+        dataset.url,
+        dataset.variable,
+        len(geometries),
+        period,
+        dry_run,
+    )
     if not geometries:
         raise TimeseriesInputError("at least one geometry is required")
     if len(geometries) > limits.max_features:
@@ -504,7 +523,9 @@ def zonal_timeseries(  # noqa: C901
             f"{len(geometries)} geometries requested; the limit is {limits.max_features}"
         )
 
-    with _open(dataset, limits, reader_cls) as reader:
+    with _timed("open dataset", url=dataset.url, variable=dataset.variable):
+        reader = _open(dataset, limits, reader_cls)
+    with reader:
         da = reader.input
         if da.ndim != 3:
             raise TimeseriesInputError(
@@ -514,7 +535,8 @@ def zonal_timeseries(  # noqa: C901
             )
         tdim = str(da.dims[0])
 
-        t_positions = resolve_time_positions(da[tdim], time_selection)
+        with _timed("resolve time selection"):
+            t_positions = resolve_time_positions(da[tdim], time_selection)
         if t_positions.size == 0:
             raise TimeseriesInputError("the time selection matches no time steps")
         if t_positions.size > limits.max_time_steps:
@@ -522,31 +544,36 @@ def zonal_timeseries(  # noqa: C901
                 f"{t_positions.size:,} time steps selected; the limit is "
                 f"{limits.max_time_steps:,}"
             )
-        t_coord = da[tdim][t_positions]
-        group_labels: xr.DataArray | None = None
-        if period:
-            group_labels = period_labels(t_coord, period)
-            labels = np.unique(group_labels.values).tolist()  # groupby's order
-        else:
-            labels = time_labels(t_coord.values)
+        with _timed("time labels", steps=t_positions.size, period=period):
+            t_coord = da[tdim][t_positions]
+            group_labels: xr.DataArray | None = None
+            if period:
+                group_labels = period_labels(t_coord, period)
+                labels = np.unique(group_labels.values).tolist()  # groupby's order
+            else:
+                labels = time_labels(t_coord.values)
 
-        zones = [_zone(g, i, da, options.all_touched) for i, g in enumerate(geometries)]
+        with _timed("rasterize geometries", geometries=len(geometries)):
+            zones = [
+                _zone(g, i, da, options.all_touched) for i, g in enumerate(geometries)
+            ]
         if all(z.coverage == "none" for z in zones):
             raise TimeseriesInputError("no geometry intersects the dataset")
 
-        grid = _ChunkGrid(reader.ds, dataset.variable, da)
-        where_vars = {c.variable for c in parse_where(dataset.where)} - {
-            dataset.variable
-        }
-        plan = ReadPlan(
-            time_steps=int(t_positions.size),
-            # `where=` reads each condition variable's chunks too
-            chunks=grid.chunks_touched(tdim, t_positions, zones)
-            * (1 + len(where_vars)),
-            chunk_bytes=grid.chunk_bytes,
-            chunk_shape=grid.chunk_shape,
-            contiguous=grid.contiguous,
-        )
+        with _timed("read plan"):
+            grid = _ChunkGrid(reader.ds, dataset.variable, da)
+            where_vars = {c.variable for c in parse_where(dataset.where)} - {
+                dataset.variable
+            }
+            plan = ReadPlan(
+                time_steps=int(t_positions.size),
+                # `where=` reads each condition variable's chunks too
+                chunks=grid.chunks_touched(tdim, t_positions, zones)
+                * (1 + len(where_vars)),
+                chunk_bytes=grid.chunk_bytes,
+                chunk_shape=grid.chunk_shape,
+                contiguous=grid.contiguous,
+            )
         logger.info("timeseries plan: %s", plan.summary())
         if dry_run:
             return ZonalTimeseries(labels=labels, zones=[], plan=plan)
@@ -577,14 +604,16 @@ def zonal_timeseries(  # noqa: C901
             else t_positions
         )
         active = [z for z in zones if z.coverage != "none"]
-        lazy = [
-            _final_stats(
-                _sufficient_stats(da, z, tsel, options.area_weighted),
-                group_labels,
-                int(z.mask.sum()),  # type: ignore[union-attr]
-            )
-            for z in active
-        ]
+        with _timed("build graph", zones=len(active)):
+            lazy = [
+                _final_stats(
+                    _sufficient_stats(da, z, tsel, options.area_weighted),
+                    group_labels,
+                    int(z.mask.sum()),  # type: ignore[union-attr]
+                )
+                for z in active
+            ]
+            arrays = [final[k] for final in lazy for k in STAT_NAMES]
 
         deadline = (
             _Deadline(started + limits.deadline_seconds, limits.deadline_seconds)
@@ -592,6 +621,12 @@ def zonal_timeseries(  # noqa: C901
             else contextlib.nullcontext()
         )
         with (
+            _timed(
+                "compute",
+                workers=workers,
+                chunks=plan.chunks,
+                estimated=_human(plan.bytes),
+            ),
             deadline,
             dask.config.set(scheduler="threads", num_workers=workers),
             warnings.catch_warnings(),
@@ -603,21 +638,21 @@ def zonal_timeseries(  # noqa: C901
             # ("Missing dependency ... where-...") with dask 2026.8.0 and
             # xarray 2026.9.0. One call still merges all graphs, so a storage
             # chunk shared by several geometries is fetched once.
-            arrays = [final[k] for final in lazy for k in STAT_NAMES]
             flat = dask.compute(*arrays)
             n = len(STAT_NAMES)
             computed = iter(
                 dict(zip(STAT_NAMES, flat[i : i + n])) for i in range(0, len(flat), n)
             )
 
-    results = []
-    for zone in zones:
-        if zone.coverage == "none":
-            empty = dict.fromkeys(STAT_NAMES)
-            empty.update(valid_pixels=0, masked_pixels=0, valid_percent=0.0)
-            results.append(ZoneResult("none", [dict(empty) for _ in labels]))
-        else:
-            results.append(ZoneResult(zone.coverage, _rows(next(computed))))
+    with _timed("collect results", labels=len(labels)):
+        results = []
+        for zone in zones:
+            if zone.coverage == "none":
+                empty = dict.fromkeys(STAT_NAMES)
+                empty.update(valid_pixels=0, masked_pixels=0, valid_percent=0.0)
+                results.append(ZoneResult("none", [dict(empty) for _ in labels]))
+            else:
+                results.append(ZoneResult(zone.coverage, _rows(next(computed))))
 
     logger.info(
         "timeseries done: %s in %.2f s", _human(plan.bytes), time.monotonic() - started

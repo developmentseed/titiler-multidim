@@ -8,6 +8,8 @@ titiler-cmr's time series can read it unchanged.
 
 from __future__ import annotations
 
+import logging
+import time
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal, Union
 
@@ -29,6 +31,8 @@ from titiler.multidim.timeseries.core import (
 )
 from titiler.multidim.timeseries.errors import TimeseriesError
 from titiler.multidim.timeseries.timesel import TimeSelection
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -160,6 +164,7 @@ class MultidimTimeseriesExtension(FactoryExtension):
                     status_code=400,
                     detail="/timeseries/statistics takes exactly one url",
                 )
+            started = time.perf_counter()
             body = geojson.model_dump(mode="json", exclude_none=True)
             try:
                 geometries, features = geometries_from_geojson(body)
@@ -187,6 +192,11 @@ class MultidimTimeseriesExtension(FactoryExtension):
                     dry_run=params.dry_run,
                 )
             except TimeseriesError as err:
+                logger.info(
+                    "timeseries request failed after %.3f s: %s",
+                    time.perf_counter() - started,
+                    err,
+                )
                 raise to_http_exception(err) from err
 
             if params.dry_run:
@@ -200,7 +210,17 @@ class MultidimTimeseriesExtension(FactoryExtension):
                     }
                 )
 
+            serialize_start = time.perf_counter()
             out = serialize(result, features)
-            if body["type"] == "FeatureCollection":
-                return {**body, "features": out}
-            return out[0]
+            response = (
+                {**body, "features": out}
+                if body["type"] == "FeatureCollection"
+                else out[0]
+            )
+            now = time.perf_counter()
+            logger.info(
+                "timeseries serialize: %.3f s; request total: %.3f s",
+                now - serialize_start,
+                now - started,
+            )
+            return response
