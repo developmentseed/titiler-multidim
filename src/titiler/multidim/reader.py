@@ -220,6 +220,33 @@ def guess_opener(
     )
 
 
+def chunk_like_storage(ds: xr.Dataset) -> xr.Dataset:
+    """Make every data variable Dask-backed with one Dask chunk per storage chunk.
+
+    `open_zarr` already does this when Dask is installed (``chunks={}``); the
+    h5netcdf and icechunk openers return lazy, unchunked arrays. Chunking
+    here, in storage order and before `get_variable` renames, sorts or
+    selects anything, keeps every Dask chunk aligned with exactly one storage
+    chunk, so a chunk shared by several reductions is fetched once.
+    Contiguous (unchunked) variables get Dask's automatic chunk size.
+    """
+    rechunked = {}
+    for name, var in ds.data_vars.items():
+        if var.chunks is not None:
+            continue
+        encoding = var.encoding
+        chunks: Any = encoding.get("preferred_chunks")
+        if not chunks:
+            sizes = encoding.get("chunksizes") or encoding.get("chunks")
+            chunks = dict(zip(var.dims, sizes)) if sizes else "auto"
+        rechunked[name] = var.chunk(chunks)
+    return ds.assign(rechunked) if rechunked else ds
+
+
+def _storage_chunked_opener(*args: Any, **kwargs: Any) -> xr.Dataset:
+    return chunk_like_storage(guess_opener(*args, **kwargs))
+
+
 def _inject_settings(options: Dict[str, Any]) -> Dict[str, Any]:
     """Default the virtual chunk authorization to the service-wide setting.
 
@@ -233,7 +260,7 @@ def _inject_settings(options: Dict[str, Any]) -> Dict[str, Any]:
     return options
 
 
-_WHERE_PREDICATE_BY_OP: Dict[str, Callable[[np.ndarray, float], np.ndarray]] = {
+_WHERE_PREDICATE_BY_OP: Dict[str, Callable[[Any, float], Any]] = {
     "==": operator.eq,
     "!=": operator.ne,
     "<": operator.lt,
@@ -261,7 +288,9 @@ class WhereCondition:
 
     raw: str  # the original string, for error messages
     variable: str
-    predicate: Callable[[np.ndarray, float], np.ndarray]
+    # operator functions: applied to numpy windows (tiles) and DataArrays
+    # (zonal time series)
+    predicate: Callable[[Any, float], Any]
     value: float
 
 
@@ -359,6 +388,25 @@ class _MaskedArray(BackendArray):
         return np.where(keep, window, np.nan).astype(self.dtype, copy=False)
 
 
+def _where_lazy(
+    data: xr.DataArray,
+    masks: Sequence[tuple[xr.DataArray, Sequence[WhereCondition]]],
+) -> xr.DataArray:
+    """`where=` masking for Dask-backed data, same semantics as _MaskedArray."""
+    keep: xr.DataArray | None = None
+    for mask, conditions in masks:
+        values = data if mask is data else mask
+        # NaN fails every condition, as in _MaskedArray._read_window
+        condition = values.notnull()
+        for c in conditions:
+            condition = condition & c.predicate(values, c.value)
+        keep = condition if keep is None else keep & condition
+    masked = data.where(keep)
+    # where() drops encoding, and rio.nodata reads _FillValue from it
+    masked.encoding = dict(data.encoding)
+    return masked
+
+
 @attr.s
 class XarrayReader(Reader):
     """Custom XarrayReader with Icechunk, virtual chunk, and `where` masking support.
@@ -372,11 +420,14 @@ class XarrayReader(Reader):
     """
 
     where: List[str] = attr.ib(factory=list, kw_only=True)
+    # Dask-back every variable with storage-aligned chunks (see
+    # chunk_like_storage); used by the zonal time series
+    storage_chunks: bool = attr.ib(default=False, kw_only=True)
 
     def __attrs_post_init__(self):
         """Configure the custom opener before the parent reads the dataset."""
         self.opener_options = _inject_settings(self.opener_options)
-        self.opener = guess_opener
+        self.opener = _storage_chunked_opener if self.storage_chunks else guess_opener
         # parse before opening: a where= syntax error 400s without any I/O
         conditions = parse_where(self.where)
         log_path = _log_path(self.src_path)
@@ -488,11 +539,17 @@ class XarrayReader(Reader):
                 )
             arrays[name] = da
         masks = [(arrays[variable], group) for variable, group in groups.items()]
+
         # copy(data=...) keeps coords, attrs and encoding (hence rio.nodata
         # and the CRS) and stays lazy: the parent already derived
         # bounds/transform from `data`, and this is the same array
-        self.input = data.copy(
-            data=indexing.LazilyIndexedArray(_MaskedArray(data, masks))
+        # storage_chunks (zonal time series): xarray's where() is already lazy
+        # and chunk-wise on the Dask graph, which _MaskedArray would hide. Tile
+        # reads keep _MaskedArray, which reads only the requested window.
+        self.input = (
+            _where_lazy(data, masks)
+            if self.storage_chunks
+            else data.copy(data=indexing.LazilyIndexedArray(_MaskedArray(data, masks)))
         )
 
     @classmethod

@@ -38,6 +38,9 @@ from titiler.multidim.extensions import open_metadata_dataset
 from titiler.multidim.factory import XarrayMosaicTilerFactory
 from titiler.multidim.reader import WhereConditionError
 from titiler.multidim.settings import ApiSettings
+from titiler.multidim.timeseries.core import Limits
+from titiler.multidim.timeseries.openeo import create_openeo_router
+from titiler.multidim.timeseries.rest import MultidimTimeseriesExtension
 
 logging.getLogger("botocore.credentials").disabled = True
 logging.getLogger("botocore.utils").disabled = True
@@ -93,11 +96,21 @@ xarray_factory = XarrayMosaicTilerFactory(
     extensions=[
         DatasetMetadataExtension(dataset_opener=open_metadata_dataset),
         ValidateExtension(dataset_opener=open_metadata_dataset),
+        MultidimTimeseriesExtension(limits=Limits.from_settings(api_settings)),
     ],
     templates=templates,
 )
 app.include_router(xarray_factory.router, tags=["Xarray Tiler API"])
 TITILER_CONFORMS_TO.update(xarray_factory.conforms_to)
+
+###############################################################################
+# openEO (pared down: synchronous zonal time series). Shares its backend with
+# /timeseries/statistics (titiler.multidim.timeseries.core)
+app.include_router(
+    create_openeo_router(Limits.from_settings(api_settings)),
+    prefix="/openeo",
+    tags=["openEO"],
+)
 
 ###############################################################################
 # TileMatrixSets endpoints
