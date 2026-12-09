@@ -475,20 +475,6 @@ def _rows(columns: Mapping[str, Any]) -> list[dict[str, float | int | None]]:
 # Entry point
 
 
-def _open(spec: DatasetSpec, reader_cls: type[XarrayReader]) -> XarrayReader:
-    try:
-        return reader_cls(
-            spec.url,
-            variable=spec.variable,
-            group=spec.group,
-            decode_times=spec.decode_times,
-            sel=list(spec.sel) if spec.sel else None,
-            where=list(spec.where),
-        )
-    except (KeyError, AssertionError, ValueError, WhereConditionError) as e:
-        raise TimeseriesInputError(f"cannot read {spec.variable!r}: {e}") from e
-
-
 def _index(positions: np.ndarray) -> slice | np.ndarray:
     """A slice when positions are consecutive (cheaper for every backend)."""
     if positions[-1] - positions[0] + 1 == positions.size:
@@ -505,7 +491,6 @@ def zonal_timeseries(  # noqa: C901
     period: Period | None = None,
     options: ZonalOptions = ZonalOptions(),
     dry_run: bool = False,
-    reader_cls: type[XarrayReader] = XarrayReader,
 ) -> ZonalTimeseries:
     """Compute zonal statistics of one geometry for every selected time step.
 
@@ -519,8 +504,6 @@ def zonal_timeseries(  # noqa: C901
         options: Pixel assignment and weighting.
         dry_run: Return the read plan without reading data (and without
             enforcing the budgets).
-        reader_cls: Reader used to open the dataset; the app's XarrayReader,
-            so URL handling, icechunk and `where=` match the tile endpoints.
 
     Raises:
         TimeseriesInputError, TimeseriesBudgetExceeded,
@@ -536,7 +519,14 @@ def zonal_timeseries(  # noqa: C901
     )
 
     with _timed("open dataset", url=dataset.url, variable=dataset.variable):
-        reader = _open(dataset, reader_cls)
+        reader = XarrayReader(
+            dataset.url,
+            variable=dataset.variable,
+            group=dataset.group,
+            decode_times=dataset.decode_times,
+            sel=list(dataset.sel) if dataset.sel else None,
+            where=list(dataset.where),
+        )
     with reader:
         da = reader.input
         if da.ndim != 3:
