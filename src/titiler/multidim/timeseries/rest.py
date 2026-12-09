@@ -1,9 +1,10 @@
 """``POST /timeseries/statistics``: the titiler-cmr-style front end.
 
-Translates query parameters and a GeoJSON body into a `zonal_timeseries`
-call. The response nests statistics the way titiler-cmr does
-(``properties.statistics[<time label>]["b1"]``), so clients written for
-titiler-cmr's time series can read it unchanged.
+Translates query parameters and a GeoJSON Feature body into a
+`zonal_timeseries` call. Like titiler-cmr, the body is exactly one Feature,
+and the response is that Feature with statistics nested the way titiler-cmr
+nests them (``properties.statistics[<time label>]["b1"]``), so clients
+written for titiler-cmr's time series can read it unchanged.
 """
 
 from __future__ import annotations
@@ -11,11 +12,11 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass
-from typing import Annotated, Any, Literal, Union
+from typing import Annotated, Any, Literal
 
 from attrs import define, field
 from fastapi import Body, Depends, HTTPException, Query
-from geojson_pydantic import Feature, FeatureCollection
+from geojson_pydantic import Feature
 from titiler.core.dependencies import DefaultDependency
 from titiler.core.factory import FactoryExtension
 from titiler.core.resources.responses import GeoJSONResponse, JSONResponse
@@ -26,10 +27,9 @@ from titiler.multidim.timeseries.core import (
     Limits,
     ZonalOptions,
     ZonalTimeseries,
-    geometries_from_geojson,
     zonal_timeseries,
 )
-from titiler.multidim.timeseries.errors import TimeseriesError
+from titiler.multidim.timeseries.errors import TimeseriesError, TimeseriesInputError
 from titiler.multidim.timeseries.timesel import TimeSelection
 
 logger = logging.getLogger(__name__)
@@ -110,18 +110,16 @@ def _band_stats(stats: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def serialize(result: ZonalTimeseries, features: list[dict]) -> list[dict]:
-    """Attach per-time statistics to each input feature."""
-    out = []
-    for feature, zone in zip(features, result.zones, strict=True):
-        props = dict(feature.get("properties") or {})
-        props["coverage"] = zone.coverage
-        props["statistics"] = {
-            label: {"b1": _band_stats(stats)}
-            for label, stats in zip(result.labels, zone.stats, strict=True)
-        }
-        out.append({**feature, "properties": props})
-    return out
+def serialize(result: ZonalTimeseries, feature: dict) -> dict:
+    """Attach per-time statistics to the input feature."""
+    assert result.stats is not None
+    props = dict(feature.get("properties") or {})
+    props["coverage"] = result.coverage
+    props["statistics"] = {
+        label: {"b1": _band_stats(stats)}
+        for label, stats in zip(result.labels, result.stats, strict=True)
+    }
+    return {**feature, "properties": props}
 
 
 @define
@@ -141,7 +139,7 @@ class MultidimTimeseriesExtension(FactoryExtension):
                 200: {
                     "content": {"application/geo+json": {}},
                     "description": (
-                        "The input Feature(s) with `properties.statistics` "
+                        "The input Feature with `properties.statistics` "
                         "keyed by time step (or period)."
                     ),
                 }
@@ -151,8 +149,8 @@ class MultidimTimeseriesExtension(FactoryExtension):
         )
         def timeseries_statistics(
             geojson: Annotated[
-                Union[FeatureCollection, Feature],
-                Body(description="GeoJSON Feature or FeatureCollection (EPSG:4326)."),
+                Feature,
+                Body(description="GeoJSON Feature (EPSG:4326).", embed=False),
             ],
             src_path=Depends(factory.path_dependency),
             reader_params=Depends(factory.reader_dependency),
@@ -167,7 +165,8 @@ class MultidimTimeseriesExtension(FactoryExtension):
             started = time.perf_counter()
             body = geojson.model_dump(mode="json", exclude_none=True)
             try:
-                geometries, features = geometries_from_geojson(body)
+                if not body.get("geometry"):
+                    raise TimeseriesInputError("the Feature has no geometry")
                 result = zonal_timeseries(
                     DatasetSpec(
                         url=src_path[0],
@@ -181,7 +180,7 @@ class MultidimTimeseriesExtension(FactoryExtension):
                         sel=reader_params.sel,
                         where=reader_params.where or (),
                     ),
-                    geometries,
+                    body["geometry"],
                     TimeSelection.from_interval(params.time_range, params.time_steps),
                     limits=self.limits,
                     period=params.temporal_resolution,
@@ -211,12 +210,7 @@ class MultidimTimeseriesExtension(FactoryExtension):
                 )
 
             serialize_start = time.perf_counter()
-            out = serialize(result, features)
-            response = (
-                {**body, "features": out}
-                if body["type"] == "FeatureCollection"
-                else out[0]
-            )
+            response = serialize(result, body)
             now = time.perf_counter()
             logger.info(
                 "timeseries serialize: %.3f s; request total: %.3f s",

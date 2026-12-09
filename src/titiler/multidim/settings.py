@@ -39,7 +39,6 @@ class ApiSettings(BaseSettings):
     # (zarr config ``async.concurrency``).
     timeseries_max_memory_bytes: int = 1536 * 1024**2
     timeseries_max_time_steps: int = 100_000
-    timeseries_max_features: int = 20
     # Stop between blocks after this many seconds, returning 504 with a
     # message, before Lambda/API Gateway kill the request. 0 disables.
     timeseries_deadline_seconds: float = 25.0

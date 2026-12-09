@@ -25,7 +25,6 @@ LIMITS = Limits(
     max_read_bytes=1024**3,
     max_memory_bytes=1536 * 1024**2,
     max_time_steps=100_000,
-    max_features=20,
     deadline_seconds=None,
 )
 
@@ -99,40 +98,35 @@ def test_core_matches_reference(weighted):
     """Means equal a brute-force xarray computation."""
     result = zonal_timeseries(
         DatasetSpec(NETCDF, "data"),
-        [BOX],
+        BOX,
         TimeSelection(),
         limits=LIMITS,
         options=ZonalOptions(area_weighted=weighted),
     )
-    means = [s["mean"] for s in result.zones[0].stats]
+    means = [s["mean"] for s in result.stats]
     np.testing.assert_allclose(means, _reference(NETCDF, "data", weighted))
-    assert result.zones[0].coverage == "center"
+    assert result.coverage == "center"
     assert len(result.labels) == 5
 
 
 def test_block_size_does_not_change_results(gappy_zarr, chunk_reads):
     """Reading in many small blocks gives identical results and the same reads."""
-    geoms = [
-        BOX,
-        {**BOX, "coordinates": [[[100, -5], [120, -5], [120, 5], [100, 5], [100, -5]]]},
-    ]
     a = zonal_timeseries(
-        DatasetSpec(gappy_zarr, "v"), geoms, TimeSelection(), limits=LIMITS
+        DatasetSpec(gappy_zarr, "v"), BOX, TimeSelection(), limits=LIMITS
     )
     one_block_reads = sorted(chunk_reads)
     chunk_reads.clear()
-    # room for one storage time chunk (3 steps) of both windows at a time
-    small = Limits(**{**LIMITS.__dict__, "max_memory_bytes": 60_000})
+    # room for one storage time chunk (3 steps) of the window at a time
+    small = Limits(**{**LIMITS.__dict__, "max_memory_bytes": 30_000})
     b = zonal_timeseries(
-        DatasetSpec(gappy_zarr, "v"), geoms, TimeSelection(), limits=small
+        DatasetSpec(gappy_zarr, "v"), BOX, TimeSelection(), limits=small
     )
     assert a.plan.blocks == 1 and b.plan.blocks == 4
     # blocks follow storage time chunks, so no chunk is fetched twice
     assert sorted(chunk_reads) == one_block_reads
-    for za, zb in zip(a.zones, b.zones):
-        for sa, sb in zip(za.stats, zb.stats):
-            for k in sa:
-                assert sa[k] == pytest.approx(sb[k], nan_ok=True)
+    for sa, sb in zip(a.stats, b.stats):
+        for k in sa:
+            assert sa[k] == pytest.approx(sb[k], nan_ok=True)
 
 
 def test_chunk_limit(gappy_zarr, chunk_reads):
@@ -141,7 +135,7 @@ def test_chunk_limit(gappy_zarr, chunk_reads):
     limits = Limits(**{**LIMITS.__dict__, "max_memory_bytes": 20_000})
     with pytest.raises(TimeseriesBudgetExceeded, match="time steps per chunk"):
         zonal_timeseries(
-            DatasetSpec(gappy_zarr, "v"), [BOX], TimeSelection(), limits=limits
+            DatasetSpec(gappy_zarr, "v"), BOX, TimeSelection(), limits=limits
         )
     assert chunk_reads == []
 
@@ -149,9 +143,9 @@ def test_chunk_limit(gappy_zarr, chunk_reads):
 def test_nan_gaps_counted(gappy_zarr):
     """Pixels that are NaN count as masked, not as zeros."""
     result = zonal_timeseries(
-        DatasetSpec(gappy_zarr, "v"), [BOX], TimeSelection(), limits=LIMITS
+        DatasetSpec(gappy_zarr, "v"), BOX, TimeSelection(), limits=LIMITS
     )
-    stats = result.zones[0].stats
+    stats = result.stats
     assert stats[0]["masked_pixels"] == 0
     assert stats[2]["masked_pixels"] > 0
     assert (
@@ -163,14 +157,14 @@ def test_monthly_mean_is_pooled(gappy_zarr):
     """A monthly mean pools all valid pixels in the month."""
     daily = zonal_timeseries(
         DatasetSpec(gappy_zarr, "v"),
-        [BOX],
+        BOX,
         TimeSelection(),
         limits=LIMITS,
         options=ZonalOptions(area_weighted=False),
     )
     monthly = zonal_timeseries(
         DatasetSpec(gappy_zarr, "v"),
-        [BOX],
+        BOX,
         TimeSelection(),
         limits=LIMITS,
         options=ZonalOptions(area_weighted=False),
@@ -178,9 +172,9 @@ def test_monthly_mean_is_pooled(gappy_zarr):
     )
     assert monthly.labels[0] == "2020-01"
     jan = [i for i, label in enumerate(daily.labels) if label.startswith("2020-01")]
-    valid = np.array([daily.zones[0].stats[i]["valid_pixels"] for i in jan])
-    means = np.array([daily.zones[0].stats[i]["mean"] for i in jan])
-    assert monthly.zones[0].stats[0]["mean"] == pytest.approx(
+    valid = np.array([daily.stats[i]["valid_pixels"] for i in jan])
+    means = np.array([daily.stats[i]["mean"] for i in jan])
+    assert monthly.stats[0]["mean"] == pytest.approx(
         (means * valid).sum() / valid.sum()
     )
 
@@ -194,7 +188,7 @@ def test_chunk_estimate_and_longitude_mapping(gappy_zarr):
     }
     plan = zonal_timeseries(
         DatasetSpec(gappy_zarr, "v"),
-        [east],
+        east,
         TimeSelection(),
         limits=LIMITS,
         dry_run=True,
@@ -208,7 +202,7 @@ def test_chunk_estimate_and_longitude_mapping(gappy_zarr):
     }
     plan = zonal_timeseries(
         DatasetSpec(gappy_zarr, "v"),
-        [west],
+        west,
         TimeSelection(),
         limits=LIMITS,
         dry_run=True,
@@ -217,20 +211,13 @@ def test_chunk_estimate_and_longitude_mapping(gappy_zarr):
 
 
 def test_estimate_matches_actual_reads(gappy_zarr, chunk_reads):
-    """The plan's chunk count is what is fetched; shared chunks are fetched once."""
+    """The plan's chunk count is what is fetched."""
     a = {"type": "Polygon", "coordinates": [[[1, 1], [3, 1], [3, 3], [1, 3], [1, 1]]]}
-    b = {"type": "Polygon", "coordinates": [[[5, 1], [7, 1], [7, 3], [5, 3], [5, 1]]]}
-    far = {
-        "type": "Polygon",
-        "coordinates": [[[150, 1], [152, 1], [152, 3], [150, 3], [150, 1]]],
-    }
-    for geoms, expected in (([a], 4), ([a, b], 4), ([a, far], 8)):
-        chunk_reads.clear()
-        result = zonal_timeseries(
-            DatasetSpec(gappy_zarr, "v"), geoms, TimeSelection(), limits=LIMITS
-        )
-        assert result.plan.chunks == expected
-        assert len(chunk_reads) == expected, (geoms, sorted(chunk_reads))
+    result = zonal_timeseries(
+        DatasetSpec(gappy_zarr, "v"), a, TimeSelection(), limits=LIMITS
+    )
+    assert result.plan.chunks == 4
+    assert len(chunk_reads) == 4, sorted(chunk_reads)
 
 
 def test_budget_rejects_before_reading(gappy_zarr, chunk_reads):
@@ -238,7 +225,7 @@ def test_budget_rejects_before_reading(gappy_zarr, chunk_reads):
     limits = Limits(**{**LIMITS.__dict__, "max_read_bytes": 1000})
     with pytest.raises(TimeseriesBudgetExceeded, match="would read about"):
         zonal_timeseries(
-            DatasetSpec(gappy_zarr, "v"), [BOX], TimeSelection(), limits=limits
+            DatasetSpec(gappy_zarr, "v"), BOX, TimeSelection(), limits=limits
         )
     assert chunk_reads == []
 
@@ -248,7 +235,7 @@ def test_deadline():
     limits = Limits(**{**LIMITS.__dict__, "deadline_seconds": 1e-9})
     with pytest.raises(TimeseriesDeadlineExceeded):
         zonal_timeseries(
-            DatasetSpec(NETCDF, "data"), [BOX], TimeSelection(), limits=limits
+            DatasetSpec(NETCDF, "data"), BOX, TimeSelection(), limits=limits
         )
 
 
@@ -261,30 +248,30 @@ def test_small_polygon_falls_back_to_touched():
         ],
     }
     result = zonal_timeseries(
-        DatasetSpec(NETCDF, "data"), [tiny], TimeSelection(), limits=LIMITS
+        DatasetSpec(NETCDF, "data"), tiny, TimeSelection(), limits=LIMITS
     )
-    assert result.zones[0].coverage == "touched"
-    assert result.zones[0].stats[0]["valid_pixels"] == 1
+    assert result.coverage == "touched"
+    assert result.stats[0]["valid_pixels"] == 1
 
 
 def test_numeric_time_and_where():
     """Integer time coordinates select by value; where= masks like tiles do."""
     plain = zonal_timeseries(
         DatasetSpec(ZARR, "CDD0"),
-        [BOX],
+        BOX,
         TimeSelection(start="2", end="5"),
         limits=LIMITS,
     )
     assert plain.labels == ["2", "3", "4", "5"]
     masked = zonal_timeseries(
         DatasetSpec(ZARR, "CDD0", where=("FROST_DAYS>0.5",)),
-        [BOX],
+        BOX,
         TimeSelection(start="2", end="5"),
         limits=LIMITS,
     )
     assert all(
         m["valid_pixels"] <= p["valid_pixels"]
-        for m, p in zip(masked.zones[0].stats, plain.zones[0].stats)
+        for m, p in zip(masked.stats, plain.stats)
     )
 
 
@@ -293,27 +280,35 @@ def test_input_errors():
     with pytest.raises(TimeseriesInputError, match="matches no time steps"):
         zonal_timeseries(
             DatasetSpec(NETCDF, "data"),
-            [BOX],
+            BOX,
             TimeSelection(start="2030-01-01"),
             limits=LIMITS,
         )
     with pytest.raises(TimeseriesInputError, match="exactly one non-spatial"):
         zonal_timeseries(
             DatasetSpec(NETCDF, "data", sel=("time=2020-01-01",)),
-            [BOX],
+            BOX,
             TimeSelection(),
             limits=LIMITS,
         )
     with pytest.raises(TimeseriesInputError, match="need a Polygon"):
         zonal_timeseries(
             DatasetSpec(NETCDF, "data"),
-            [{"type": "Point", "coordinates": [0, 0]}],
+            {"type": "Point", "coordinates": [0, 0]},
             TimeSelection(),
             limits=LIMITS,
         )
+    outside = {
+        "type": "Polygon",
+        "coordinates": [[[10, 95], [20, 95], [20, 99], [10, 99], [10, 95]]],
+    }
+    with pytest.raises(TimeseriesInputError, match="does not intersect"):
+        zonal_timeseries(
+            DatasetSpec(NETCDF, "data"), outside, TimeSelection(), limits=LIMITS
+        )
     with pytest.raises(TimeseriesInputError, match="cannot read"):
         zonal_timeseries(
-            DatasetSpec(NETCDF, "nope"), [BOX], TimeSelection(), limits=LIMITS
+            DatasetSpec(NETCDF, "nope"), BOX, TimeSelection(), limits=LIMITS
         )
 
 
@@ -340,20 +335,16 @@ def test_rest_unweighted_matches_existing_statistics(app):
         assert stats["b1"]["count"] == single["count"]
 
 
-def test_rest_feature_collection_and_dry_run(app):
-    """FeatureCollections keep their features; dry runs return the plan."""
-    fc = {
-        "type": "FeatureCollection",
-        "features": [FEATURE, {**FEATURE, "properties": {"name": "two"}}],
-    }
-    r = app.post(
-        "/timeseries/statistics", params={"url": NETCDF, "variable": "data"}, json=fc
-    )
-    assert [f["properties"]["name"] for f in r.json()["features"]] == ["box", "two"]
+def test_rest_takes_one_feature_and_dry_run(app):
+    """The body is exactly one Feature, as in titiler-cmr; dry runs return the plan."""
+    params = {"url": NETCDF, "variable": "data"}
+    fc = {"type": "FeatureCollection", "features": [FEATURE]}
+    assert app.post("/timeseries/statistics", params=params, json=fc).status_code == 422
+    no_geometry = {"type": "Feature", "properties": {}, "geometry": None}
+    r = app.post("/timeseries/statistics", params=params, json=no_geometry)
+    assert r.status_code == 400 and "no geometry" in r.json()["detail"]
     dry = app.post(
-        "/timeseries/statistics",
-        params={"url": NETCDF, "variable": "data", "dry_run": "true"},
-        json=FEATURE,
+        "/timeseries/statistics", params={**params, "dry_run": "true"}, json=FEATURE
     ).json()
     assert dry["within_budget"] is True and dry["time_steps"] == 5
 
@@ -405,7 +396,7 @@ def test_inclusive_end_covers_the_whole_last_day(tmp_path):
     )
     inclusive = zonal_timeseries(
         DatasetSpec(path, "v"),
-        [SQUARE],
+        SQUARE,
         TimeSelection.from_interval("2020-01-01/2020-01-04"),
         limits=LIMITS,
     )
@@ -423,7 +414,7 @@ def test_utc_bounds(tmp_path):
         TimeSelection(start="2020-01-02T01:00:00+01:00", end="2020-01-02T23:00:00Z"),
     ):
         result = zonal_timeseries(
-            DatasetSpec(path, "v"), [SQUARE], selection, limits=LIMITS
+            DatasetSpec(path, "v"), SQUARE, selection, limits=LIMITS
         )
         assert result.labels[0] == "2020-01-02T00:00:00"
         assert result.labels[-1] == "2020-01-02T23:00:00"
@@ -433,7 +424,7 @@ def test_periods_only_where_steps_are_selected(gappy_zarr):
     """Pooling yields only periods that contain selected steps (no empty bins)."""
     result = zonal_timeseries(
         DatasetSpec(gappy_zarr, "v"),
-        [BOX],
+        BOX,
         TimeSelection(steps=["2020-01-01", "2020-03-16"]),
         limits=LIMITS,
         period="month",
@@ -451,7 +442,7 @@ def test_noleap_calendar(tmp_path):
     # 2001-02 in a noleap calendar has 28 days
     ranged = zonal_timeseries(
         spec,
-        [SQUARE],
+        SQUARE,
         TimeSelection.from_interval("2001-02-27/2001-03-01"),
         limits=LIMITS,
     )
@@ -461,12 +452,12 @@ def test_noleap_calendar(tmp_path):
         "2001-03-01T00:00:00",
     ]
     nearest = zonal_timeseries(
-        spec, [SQUARE], TimeSelection(steps=["2001-02-27T13:00"]), limits=LIMITS
+        spec, SQUARE, TimeSelection(steps=["2001-02-27T13:00"]), limits=LIMITS
     )
     assert nearest.labels == ["2001-02-28T00:00:00"]
     monthly = zonal_timeseries(
         spec,
-        [SQUARE],
+        SQUARE,
         TimeSelection(),
         limits=LIMITS,
         period="month",
@@ -474,8 +465,8 @@ def test_noleap_calendar(tmp_path):
     )
     assert monthly.labels == ["2001-02", "2001-03"]
     # values are the step index: Feb 20-28 -> 0..8, Mar 1-11 -> 9..19
-    assert monthly.zones[0].stats[0]["mean"] == pytest.approx(4.0)
-    assert monthly.zones[0].stats[1]["mean"] == pytest.approx(14.0)
+    assert monthly.stats[0]["mean"] == pytest.approx(4.0)
+    assert monthly.stats[1]["mean"] == pytest.approx(14.0)
 
 
 def test_period_needs_datetime_coordinate():
@@ -483,7 +474,7 @@ def test_period_needs_datetime_coordinate():
     with pytest.raises(TimeseriesInputError, match="datetime time coordinate"):
         zonal_timeseries(
             DatasetSpec(ZARR, "CDD0"),
-            [BOX],
+            BOX,
             TimeSelection(),
             limits=LIMITS,
             period="month",

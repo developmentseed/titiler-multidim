@@ -1,7 +1,7 @@
 """Zonal time series core.
 
-One function, `zonal_timeseries`, computes area-based statistics for every
-selected time step of a (time, y, x) variable. Front ends (``POST
+One function, `zonal_timeseries`, computes area-based statistics of one
+geometry for every selected time step of a (time, y, x) variable. Front ends (``POST
 /timeseries/statistics``) only translate their request into these
 arguments and the result into their response format.
 
@@ -9,13 +9,11 @@ The computation is plain numpy over windows read through the same lazy
 `XarrayReader` the tile endpoints use (so `where=` masking is the tiles'
 `_MaskedArray`):
 
-* Each geometry is reprojected once to the grid's CRS and rasterized with
+* The geometry is reprojected once to the grid's CRS and rasterized with
   rasterio onto the window of cells its bounds overlap, then cropped to the
   cells it covers. Data is never reprojected or resampled, and no full-grid
   mask is ever built.
-* Geometries whose storage chunks overlap are grouped, and each group's
-  bounding window is read once per block of time steps, so a storage chunk
-  shared by several geometries is fetched once. One windowed read lets
+* That window is read once per block of time steps. One windowed read lets
   Zarr/Icechunk fetch all of its chunks concurrently.
 * Before anything is read, the storage chunks the request touches are
   counted, and requests over ``max_read_bytes`` are rejected. Time steps
@@ -23,7 +21,7 @@ The computation is plain numpy over windows read through the same lazy
   fetched twice), sized to fit ``max_memory_bytes``; the next block is
   read while the current one is reduced. The deadline is checked between
   blocks.
-* Per time step, each geometry reduces to sufficient statistics (weighted
+* Per time step, the window reduces to sufficient statistics (weighted
   sums, min, max, valid counts). Day/month/year pooling sums those by
   period label, so a monthly mean is the exact pooled mean over all valid
   pixels in the month, not a mean of daily means.
@@ -37,7 +35,7 @@ import logging
 import math
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Iterator, Literal, Mapping, Sequence
 
 import numpy as np
@@ -75,7 +73,7 @@ POLYGONAL = ("Polygon", "MultiPolygon")
 # An estimate, not a measurement; Zarr's transient decoded chunks are extra.
 MEMORY_PER_CELL = 48
 
-Coverage = Literal["center", "touched", "none"]
+Coverage = Literal["center", "touched"]
 
 STAT_NAMES = (
     "mean",
@@ -126,7 +124,6 @@ class Limits:
     max_read_bytes: int
     max_memory_bytes: int
     max_time_steps: int
-    max_features: int
     deadline_seconds: float | None
 
     @classmethod
@@ -136,7 +133,6 @@ class Limits:
             max_read_bytes=settings.timeseries_max_read_bytes,
             max_memory_bytes=settings.timeseries_max_memory_bytes,
             max_time_steps=settings.timeseries_max_time_steps,
-            max_features=settings.timeseries_max_features,
             deadline_seconds=settings.timeseries_deadline_seconds or None,
         )
 
@@ -170,20 +166,17 @@ class ReadPlan:
 
 
 @dataclass
-class ZoneResult:
-    """Statistics for one geometry, one entry per output label."""
-
-    coverage: Coverage
-    stats: list[dict[str, float | int | None]]
-
-
-@dataclass
 class ZonalTimeseries:
-    """Result of `zonal_timeseries`; front ends serialize this."""
+    """Result of `zonal_timeseries`; front ends serialize this.
+
+    `coverage` and `stats` are None for a dry run; otherwise `stats` has one
+    entry per label.
+    """
 
     labels: list[str]
-    zones: list[ZoneResult]
     plan: ReadPlan
+    coverage: Coverage | None = None
+    stats: list[dict[str, float | int | None]] | None = None
 
 
 @contextlib.contextmanager
@@ -208,13 +201,13 @@ def _spatial_dims(da: xr.DataArray) -> tuple[str, str]:
 
 @dataclass
 class _Zone:
-    """One geometry on the grid: a window of `da` and the cells used in it."""
+    """The geometry on the grid: a window of `da` and the cells used in it."""
 
     coverage: Coverage
-    rows: slice = slice(0, 0)
-    cols: slice = slice(0, 0)
-    mask: np.ndarray | None = None  # (rows, cols) bool
-    weights: np.ndarray | None = None  # (rows,) per-row cell weight
+    rows: slice
+    cols: slice
+    mask: np.ndarray  # (rows, cols) bool
+    weights: np.ndarray  # (rows,) per-row cell weight
 
 
 def _overlap(coords: np.ndarray, half: float, lo: float, hi: float) -> slice | None:
@@ -225,15 +218,17 @@ def _overlap(coords: np.ndarray, half: float, lo: float, hi: float) -> slice | N
 
 def _zone(
     geom: Mapping[str, Any],
-    index: int,
     da: xr.DataArray,
     all_touched: bool,
     area_weighted: bool,
-) -> _Zone:
-    """Mask one EPSG:4326 geometry onto the grid of `da` (no data read)."""
+) -> _Zone | None:
+    """Mask an EPSG:4326 geometry onto the grid of `da` (no data read).
+
+    None when the geometry covers no cell.
+    """
     if geom.get("type") not in POLYGONAL:
         raise TimeseriesInputError(
-            f"geometry #{index} is a {geom.get('type')}; zonal statistics "
+            f"the geometry is a {geom.get('type')}; zonal statistics "
             "need a Polygon or MultiPolygon"
         )
     # reproject the geometry once, never the data
@@ -244,12 +239,12 @@ def _zone(
         xres, yres = da.rio.resolution()
         transform = da.rio.transform()
     except OneDimensionalRaster:
-        return _Zone("none")
+        return None
     minx, miny, maxx, maxy = geometry_bounds(native)
     rows = _overlap(da[ydim].values, abs(yres) / 2, miny, maxy)
     cols = _overlap(da[xdim].values, abs(xres) / 2, minx, maxx)
     if rows is None or cols is None:
-        return _Zone("none")
+        return None
 
     # rasterize onto the window around the geometry, never the full grid
     window = Window(
@@ -283,7 +278,7 @@ def _zone(
             mask=mask[r[0] : r[-1] + 1, c[0] : c[-1] + 1],
             weights=weights,
         )
-    return _Zone("none")
+    return None
 
 
 # --------------------------------------------------------------------------
@@ -373,54 +368,6 @@ def _source_spatial_dims(src: xr.DataArray) -> tuple[str | None, str | None]:
         )
 
 
-@dataclass
-class _Cluster:
-    """Geometries read together: one window covering all of their windows."""
-
-    zones: list[_Zone]
-    chunks: set[tuple[int, int]]
-    rows: slice = field(init=False)
-    cols: slice = field(init=False)
-
-    def __post_init__(self):
-        """Bounding window of the member zones."""
-        self.rows = slice(
-            min(z.rows.start for z in self.zones), max(z.rows.stop for z in self.zones)
-        )
-        self.cols = slice(
-            min(z.cols.start for z in self.zones), max(z.cols.stop for z in self.zones)
-        )
-
-    @property
-    def cells(self) -> int:
-        """Cells in the window, per time step."""
-        return (self.rows.stop - self.rows.start) * (self.cols.stop - self.cols.start)
-
-
-def _clusters(zones: list[_Zone], grid: _ChunkGrid) -> list[_Cluster]:
-    """Group geometries that share storage chunks, so each chunk is read once.
-
-    Geometries with no chunk in common are read separately, so far-apart
-    geometries do not read everything between them.
-    """
-    groups = [([z], grid.spatial_chunks(z.rows, z.cols)) for z in zones]
-    merged = True
-    while merged:
-        merged = False
-        for i, j in itertools.combinations(range(len(groups)), 2):
-            if groups[i][1] & groups[j][1]:
-                zi, ci = groups[i]
-                zj, cj = groups.pop(j)
-                groups[i] = (zi + zj, ci | cj)
-                merged = True
-                break
-    clusters = [_Cluster(zs, set()) for zs, _ in groups]
-    for cl in clusters:
-        # the bounding window may cover chunks between the geometries
-        cl.chunks = grid.spatial_chunks(cl.rows, cl.cols)
-    return clusters
-
-
 def _blocks(time_chunks: np.ndarray, max_steps: int) -> list[slice]:
     """Split selected steps into blocks of whole storage time chunks.
 
@@ -445,17 +392,10 @@ def _blocks(time_chunks: np.ndarray, max_steps: int) -> list[slice]:
 
 
 def _reduce(
-    block: np.ndarray,
-    zone: _Zone,
-    cluster: _Cluster,
-    nodata: float | None,
+    block: np.ndarray, zone: _Zone, nodata: float | None
 ) -> dict[str, np.ndarray]:
-    """Per-time-step sums, extremes and counts for one geometry in one block."""
-    assert zone.mask is not None and zone.weights is not None
-    r0 = zone.rows.start - cluster.rows.start
-    c0 = zone.cols.start - cluster.cols.start
-    h, w = zone.mask.shape
-    v = block[:, r0 : r0 + h, c0 : c0 + w].astype("float64")  # a copy
+    """Per-time-step sums, extremes and counts of one block of the window."""
+    v = block.astype("float64")  # a copy, zeroed below
     valid = np.isfinite(v) & zone.mask
     if nodata is not None and not np.isnan(nodata):
         valid &= v != nodata
@@ -558,7 +498,7 @@ def _index(positions: np.ndarray) -> slice | np.ndarray:
 
 def zonal_timeseries(  # noqa: C901
     dataset: DatasetSpec,
-    geometries: Sequence[Mapping[str, Any]],
+    geometry: Mapping[str, Any],
     time_selection: TimeSelection,
     *,
     limits: Limits,
@@ -567,12 +507,12 @@ def zonal_timeseries(  # noqa: C901
     dry_run: bool = False,
     reader_cls: type[XarrayReader] = XarrayReader,
 ) -> ZonalTimeseries:
-    """Compute zonal statistics for every selected time step.
+    """Compute zonal statistics of one geometry for every selected time step.
 
     Args:
         dataset: Dataset and variable to read. After `sel`, the variable must
             have exactly one non-spatial dimension, which is treated as time.
-        geometries: GeoJSON Polygon/MultiPolygon geometries in EPSG:4326.
+        geometry: GeoJSON Polygon or MultiPolygon in EPSG:4326.
         time_selection: Which time steps to read.
         limits: Budgets; a request over budget raises before any data is read.
         period: Optional calendar aggregation (day, month, year).
@@ -588,19 +528,12 @@ def zonal_timeseries(  # noqa: C901
     """
     started = time.monotonic()
     logger.info(
-        "timeseries start: url=%s variable=%s geometries=%d period=%s dry_run=%s",
+        "timeseries start: url=%s variable=%s period=%s dry_run=%s",
         dataset.url,
         dataset.variable,
-        len(geometries),
         period,
         dry_run,
     )
-    if not geometries:
-        raise TimeseriesInputError("at least one geometry is required")
-    if len(geometries) > limits.max_features:
-        raise TimeseriesBudgetExceeded(
-            f"{len(geometries)} geometries requested; the limit is {limits.max_features}"
-        )
 
     with _timed("open dataset", url=dataset.url, variable=dataset.variable):
         reader = _open(dataset, reader_cls)
@@ -634,36 +567,27 @@ def zonal_timeseries(  # noqa: C901
             else:
                 labels = time_labels(t_coord.values)
 
-        with _timed("rasterize geometries", geometries=len(geometries)):
-            zones = [
-                _zone(g, i, da, options.all_touched, options.area_weighted)
-                for i, g in enumerate(geometries)
-            ]
-        active = [z for z in zones if z.coverage != "none"]
-        if not active:
-            raise TimeseriesInputError("no geometry intersects the dataset")
+        with _timed("rasterize geometry"):
+            zone = _zone(geometry, da, options.all_touched, options.area_weighted)
+        if zone is None:
+            raise TimeseriesInputError("the geometry does not intersect the dataset")
 
         with _timed("read plan"):
             grid = _ChunkGrid(reader.ds, dataset.variable, da)
-            clusters = _clusters(active, grid)
             time_chunks = grid.time_chunks(t_positions)
             where_vars = {c.variable for c in parse_where(dataset.where)} - {
                 dataset.variable
             }
-            # memory per selected step: every cluster window, plus the
-            # `where=` condition variables read alongside
-            step_bytes = (
-                sum(cl.cells for cl in clusters)
-                * MEMORY_PER_CELL
-                * (1 + len(where_vars))
-            )
+            # memory per selected step: the window, plus the `where=`
+            # condition variables read alongside
+            step_bytes = zone.mask.size * MEMORY_PER_CELL * (1 + len(where_vars))
             max_steps = max(limits.max_memory_bytes // step_bytes, 1)
             blocks = _blocks(time_chunks, max_steps)
             plan = ReadPlan(
                 time_steps=int(t_positions.size),
                 # `where=` reads each condition variable's chunks too
                 chunks=np.unique(time_chunks).size
-                * len(set().union(*(cl.chunks for cl in clusters)))
+                * len(grid.spatial_chunks(zone.rows, zone.cols))
                 * (1 + len(where_vars)),
                 chunk_bytes=grid.chunk_bytes,
                 chunk_shape=grid.chunk_shape,
@@ -672,7 +596,7 @@ def zonal_timeseries(  # noqa: C901
             )
         logger.info("timeseries plan: %s", plan.summary())
         if dry_run:
-            return ZonalTimeseries(labels=labels, zones=[], plan=plan)
+            return ZonalTimeseries(labels=labels, plan=plan)
 
         largest = max(b.stop - b.start for b in blocks)
         if largest * step_bytes > limits.max_memory_bytes:
@@ -692,15 +616,13 @@ def zonal_timeseries(  # noqa: C901
                 "steps per chunk are expensive to read as long time series."
             )
 
-        def read(block: slice) -> list[np.ndarray]:
+        def read(block: slice) -> np.ndarray:
             tsel = _index(t_positions[block])
-            return [
-                np.asarray(da.isel({tdim: tsel, ydim: cl.rows, xdim: cl.cols}).values)
-                for cl in clusters
-            ]
+            window = da.isel({tdim: tsel, ydim: zone.rows, xdim: zone.cols})
+            return np.asarray(window.values)
 
         n = int(t_positions.size)
-        acc = {id(z): {k: np.empty(n) for k in (*_SUMS, "min", "max")} for z in active}
+        acc = {k: np.empty(n) for k in (*_SUMS, "min", "max")}
         nodata = da.rio.nodata
 
         def check_deadline(done: int) -> None:
@@ -725,35 +647,24 @@ def zonal_timeseries(  # noqa: C901
                 check_deadline(0)
                 pending = pool.submit(read, blocks[0])
                 for i, block in enumerate(blocks):
-                    windows = pending.result()
+                    window = pending.result()
                     if i + 1 < len(blocks):
                         check_deadline(i + 1)
                         pending = pool.submit(read, blocks[i + 1])
-                    for cl, window in zip(clusters, windows, strict=True):
-                        for z in cl.zones:
-                            for k, v in _reduce(window, z, cl, nodata).items():
-                                acc[id(z)][k][block] = v
+                    for k, v in _reduce(window, zone, nodata).items():
+                        acc[k][block] = v
             finally:
                 pool.shutdown(wait=False, cancel_futures=True)
 
     with _timed("collect results", labels=len(labels)):
-        results = []
-        for zone in zones:
-            if zone.coverage == "none":
-                empty = dict.fromkeys(STAT_NAMES)
-                empty.update(valid_pixels=0, masked_pixels=0, valid_percent=0.0)
-                results.append(ZoneResult("none", [dict(empty) for _ in labels]))
-            else:
-                assert zone.mask is not None
-                final = _final_stats(
-                    acc[id(zone)], groups, len(labels), int(zone.mask.sum())
-                )
-                results.append(ZoneResult(zone.coverage, _rows(final)))
+        stats = _rows(_final_stats(acc, groups, len(labels), int(zone.mask.sum())))
 
     logger.info(
         "timeseries done: %s in %.2f s", _human(plan.bytes), time.monotonic() - started
     )
-    return ZonalTimeseries(labels=labels, zones=results, plan=plan)
+    return ZonalTimeseries(
+        labels=labels, plan=plan, coverage=zone.coverage, stats=stats
+    )
 
 
 def _human(n: float) -> str:
@@ -762,26 +673,3 @@ def _human(n: float) -> str:
             return f"{n:.0f} {unit}"
         n /= 1024
     return f"{n:.1f} TiB"
-
-
-def geometries_from_geojson(obj: Mapping[str, Any]) -> tuple[list[dict], list[dict]]:
-    """Split a GeoJSON Geometry/Feature/FeatureCollection into geometries and features."""
-    kind = obj.get("type")
-    if kind == "FeatureCollection":
-        feats = list(obj.get("features") or [])
-    elif kind == "Feature":
-        feats = [obj]
-    elif kind in POLYGONAL:
-        feats = [{"type": "Feature", "geometry": obj, "properties": {}}]
-    else:
-        raise TimeseriesInputError(
-            f"expected a GeoJSON Polygon, MultiPolygon, Feature or "
-            f"FeatureCollection, got {kind!r}"
-        )
-    geoms = []
-    for i, f in enumerate(feats):
-        g = f.get("geometry")
-        if not g:
-            raise TimeseriesInputError(f"feature #{i} has no geometry")
-        geoms.append(dict(g))
-    return geoms, feats
