@@ -1,0 +1,99 @@
+# Local development stack: titiler-multidim API + RustFS as a fake S3.
+#
+#   docker compose up --build
+#
+# - API (hot reload from ./src):  http://localhost:8000/api.html
+# - RustFS S3 API:                 http://localhost:9000
+# - RustFS console:                http://localhost:9001  (rustfsadmin / rustfsadmin)
+#
+# On start, the `seed` service uploads tests/fixtures to s3://titiler-multidim-local/,
+# so you can try for example:
+#
+#   curl "http://localhost:8000/info?url=s3://titiler-multidim-local/zarr_store_v3.zarr&variable=CDD0&decode_times=false&sel=time=0"
+#
+# Upload more data from the host with any S3 client, e.g.
+#   AWS_ACCESS_KEY_ID=rustfsadmin AWS_SECRET_ACCESS_KEY=rustfsadmin \
+#     aws --endpoint-url http://localhost:9000 s3 cp --recursive my.zarr s3://titiler-multidim-local/my.zarr
+#
+# Every S3 URL the API opens goes to RustFS, not AWS, while this stack is running.
+
+name: titiler-multidim
+
+x-s3-env: &s3-env
+  AWS_ACCESS_KEY_ID: ${RUSTFS_ACCESS_KEY:-rustfsadmin}
+  AWS_SECRET_ACCESS_KEY: ${RUSTFS_SECRET_KEY:-rustfsadmin}
+  # An IP address rather than the `rustfs` hostname on purpose: icechunk's S3
+  # client uses virtual-hosted addressing (<bucket>.rustfs) for hostnames and
+  # has no environment variable to force path-style, but AWS SDKs switch to
+  # path-style for IP endpoints. boto3/s3fs and obstore are fine either way.
+  AWS_ENDPOINT_URL: http://${RUSTFS_IP:-10.250.0.10}:9000
+  AWS_ALLOW_HTTP: "true" # obstore refuses plain-HTTP endpoints without this
+  AWS_REGION: us-east-1
+  AWS_DEFAULT_REGION: us-east-1
+  SEED_BUCKET: ${SEED_BUCKET:-titiler-multidim-local}
+
+services:
+  rustfs:
+    image: ${RUSTFS_IMAGE:-rustfs/rustfs:latest}
+    command: ["/data"]
+    environment:
+      RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:-rustfsadmin}
+      RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:-rustfsadmin}
+      RUSTFS_VOLUMES: /data
+      RUSTFS_ADDRESS: 0.0.0.0:9000
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_CONSOLE_ADDRESS: 0.0.0.0:9001
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - rustfs-data:/data
+    networks:
+      default:
+        ipv4_address: ${RUSTFS_IP:-10.250.0.10}
+
+  # One-shot job: create the bucket and upload tests/fixtures. Re-running it
+  # (docker compose run --rm seed) overwrites the objects with the fixtures.
+  seed:
+    build: .
+    command: ["python", "scripts/seed_s3.py", "/fixtures"]
+    environment:
+      <<: *s3-env
+    volumes:
+      - ./scripts:/app/scripts:ro
+      - ./tests/fixtures:/fixtures:ro
+    depends_on:
+      - rustfs
+    restart: "no"
+
+  api:
+    build: .
+    command:
+      - uvicorn
+      - titiler.multidim.main:app
+      - --host=0.0.0.0
+      - --port=8000
+      - --reload
+      - --reload-dir=/app/src
+    environment:
+      <<: *s3-env
+      TITILER_MULTIDIM_DEBUG: "true"
+      # Uncomment to authorize icechunk virtual chunks stored in RustFS:
+      # TITILER_MULTIDIM_AUTHORIZED_CHUNK_ACCESS: '{"s3://titiler-multidim-local/": {"from_env": true}}'
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./src:/app/src
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+
+networks:
+  default:
+    ipam:
+      config:
+        # Change with RUSTFS_SUBNET/RUSTFS_IP if this overlaps a network you use.
+        - subnet: ${RUSTFS_SUBNET:-10.250.0.0/24}
+
+volumes:
+  rustfs-data:
