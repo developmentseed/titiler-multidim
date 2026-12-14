@@ -41,6 +41,56 @@ the store opens and Earthdata login succeeds, but tile requests fail with
 `AccessDenied ... explicit deny in an identity-based policy`. To test those
 datasets, run the service on a machine in `us-west-2` or use a dev deployment.
 
+### With Docker Compose
+
+`docker-compose.yml` runs the API next to [RustFS](https://github.com/rustfs/rustfs),
+an S3-compatible server, so you can work with `s3://` datasets without an AWS
+account:
+
+```bash
+docker compose up --build
+```
+
+| Service | URL |
+| --- | --- |
+| API docs | <http://localhost:8000/api.html> |
+| RustFS S3 API | <http://localhost:9000> |
+| RustFS console | <http://localhost:9001> (user `rustfsadmin`, password `rustfsadmin`) |
+
+On startup a `seed` job creates the bucket `titiler-multidim-local` and uploads
+`tests/fixtures` to it. Each fixture keeps its name, for example
+`s3://titiler-multidim-local/zarr_store_v3.zarr`:
+
+```bash
+curl "http://localhost:8000/info?url=s3://titiler-multidim-local/zarr_store_v3.zarr&variable=CDD0&decode_times=false&sel=time=0"
+```
+
+The API container mounts `./src` and reloads when you edit the code. To add
+your own data, upload it with any S3 client:
+
+```bash
+AWS_ACCESS_KEY_ID=rustfsadmin AWS_SECRET_ACCESS_KEY=rustfsadmin \
+  aws --endpoint-url http://localhost:9000 \
+  s3 cp --recursive my_store.zarr s3://titiler-multidim-local/my_store.zarr
+```
+
+Uploaded data is kept in the `rustfs-data` volume between runs. Run
+`docker compose run --rm seed` to upload the fixtures again, or
+`docker compose down -v` to delete everything.
+
+Things to know:
+
+- While the stack runs, the API sends every `s3://` URL to RustFS, so datasets
+  in real AWS buckets can't be read. That includes the
+  `icechunk_virtual_accessible` fixture, whose chunks live in a NASA bucket.
+- The API still needs internet access, because the Zarr reader asks AWS which
+  region a bucket is in before it opens the store.
+- RustFS has the fixed address `10.250.0.10`, because Icechunk only reaches an
+  S3 emulator by IP address (with a hostname it looks up `<bucket>.<host>`,
+  which doesn't exist). If `10.250.0.0/24` overlaps a network you use, set
+  `RUSTFS_SUBNET` and `RUSTFS_IP`, for example
+  `RUSTFS_SUBNET=10.99.0.0/24 RUSTFS_IP=10.99.0.10 docker compose up`.
+
 ## Mosaic requests
 
 Every Xarray data endpoint accepts one to twenty ordered `url` query values. Reuse the same `variable`, `group`, `decode_times`, and `sel` parameters for each source; no MosaicJSON or STAC manifest is needed. Overlapping valid pixels use the first URL by default (set `pixel_selection` to another supported rio-tiler strategy when needed).
