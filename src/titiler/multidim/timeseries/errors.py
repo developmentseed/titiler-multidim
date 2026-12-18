@@ -1,0 +1,36 @@
+"""Errors raised by the zonal time series core.
+
+The core raises these and nothing HTTP-specific; the front end maps them
+to its own error format (FastAPI ``detail`` for REST).
+"""
+
+from starlette import status
+
+
+class TimeseriesError(Exception):
+    """Base class; `status_code` is the HTTP status the front end uses."""
+
+    status_code: int = status.HTTP_400_BAD_REQUEST
+
+
+class TimeseriesInputError(TimeseriesError):
+    """The request cannot be answered as written (bad time, geometry, variable)."""
+
+
+class TimeseriesBudgetExceeded(TimeseriesError):
+    """The read plan exceeds a configured budget; nothing was read.
+
+    Uses 400, as titiler-cmr's timeseries size check does, since the fix is
+    on the client side (smaller area, fewer time steps).
+    """
+
+
+class TimeseriesDeadlineExceeded(TimeseriesError):
+    """The read ran past the configured deadline and was abandoned.
+
+    Raised between blocks, before the platform (Lambda / API Gateway) kills
+    the request, so the client gets an actionable message instead of a bare
+    gateway timeout.
+    """
+
+    status_code = status.HTTP_504_GATEWAY_TIMEOUT

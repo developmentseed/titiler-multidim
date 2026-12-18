@@ -15,7 +15,7 @@ class ApiSettings(BaseSettings):
 
     name: str = "titiler-multidim"
     cors_origins: str = "*"
-    cors_allow_methods: str = "GET"
+    cors_allow_methods: str = "GET,POST"
     cachecontrol: str = "public, max-age=3600"
     root_path: str = ""
     debug: bool = False
@@ -25,6 +25,23 @@ class ApiSettings(BaseSettings):
     # comma-separated directory prefixes datasets may be opened from; empty =
     # any. Matching rules live in factory.DatasetPathParams
     allowed_url_prefixes: Annotated[list[str], NoDecode] = []
+
+    # Zonal time series budgets (/timeseries/statistics).
+    # Estimated decompressed bytes of storage chunks one request may read;
+    # checked against the read plan before any data is read. Tune from
+    # benchmarks against real stores: the default is sized for the 30 s
+    # Lambda timeout.
+    timeseries_max_read_bytes: int = 1024**3
+    # Memory the computation may use. Time steps are read in blocks of
+    # whole storage time chunks sized to fit; a request whose single time
+    # chunk does not fit for its area is rejected. Default leaves headroom
+    # on the 3009 MB Lambda. Read concurrency within a block is Zarr's
+    # (zarr config ``async.concurrency``).
+    timeseries_max_memory_bytes: int = 1536 * 1024**2
+    timeseries_max_time_steps: int = 100_000
+    # Stop between blocks after this many seconds, returning 504 with a
+    # message, before Lambda/API Gateway kill the request. 0 disables.
+    timeseries_deadline_seconds: float = 25.0
 
     model_config = SettingsConfigDict(
         env_prefix="TITILER_MULTIDIM_", env_file=".env", extra="ignore"
