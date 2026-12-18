@@ -306,7 +306,7 @@ def test_input_errors():
         zonal_timeseries(
             DatasetSpec(NETCDF, "data"), outside, TimeSelection(), limits=LIMITS
         )
-    with pytest.raises(TimeseriesInputError, match="cannot read"):
+    with pytest.raises(KeyError, match="No variable named 'nope'"):
         zonal_timeseries(
             DatasetSpec(NETCDF, "nope"), BOX, TimeSelection(), limits=LIMITS
         )

@@ -49,7 +49,7 @@ from rasterio.windows import transform as window_transform
 from rioxarray.exceptions import MissingSpatialDimensionError, OneDimensionalRaster
 from titiler.xarray.io import X_DIM_NAMES, Y_DIM_NAMES
 
-from titiler.multidim.reader import WhereConditionError, XarrayReader, parse_where
+from titiler.multidim.reader import XarrayReader, parse_where
 from titiler.multidim.timeseries.errors import (
     TimeseriesBudgetExceeded,
     TimeseriesDeadlineExceeded,
@@ -233,6 +233,8 @@ def _zone(
         )
     # reproject the geometry once, never the data
     crs = da.rio.crs
+    if crs is None:
+        crs = WGS84
     native = geom if crs == WGS84 else transform_geom(WGS84, crs, geom)
     ydim, xdim = _spatial_dims(da)
     try:
@@ -395,7 +397,7 @@ def _reduce(
     block: np.ndarray, zone: _Zone, nodata: float | None
 ) -> dict[str, np.ndarray]:
     """Per-time-step sums, extremes and counts of one block of the window."""
-    v = block.astype("float64")  # a copy, zeroed below
+    v = block.copy()  # a copy, zeroed below
     valid = np.isfinite(v) & zone.mask
     if nodata is not None and not np.isnan(nodata):
         valid &= v != nodata
