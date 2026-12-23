@@ -108,12 +108,20 @@ class AppSettings(BaseSettings):
         ),
     )
 
+    allowed_url_prefixes: str | None = Field(
+        None,
+        description=(
+            "Comma-separated URL prefixes datasets may be opened from. "
+            "Forwarded to the Lambda, where an empty value allows any URL."
+        ),
+    )
+
     model_config = SettingsConfigDict(
         env_file=".env", extra="ignore", env_prefix="TITILER_MULTIDIM_"
     )
 
     def model_post_init(self, __context: Any) -> None:
-        """Add authorized_chunk_access to additional_env if set."""
+        """Forward the settings the Lambda reads at runtime, when set."""
         if self.authorized_chunk_access:
             self.additional_env["TITILER_MULTIDIM_AUTHORIZED_CHUNK_ACCESS"] = (
                 self.authorized_chunk_access
@@ -121,4 +129,8 @@ class AppSettings(BaseSettings):
         if self.earthdata_secret_arn:
             self.additional_env["TITILER_MULTIDIM_EARTHDATA_SECRET_ARN"] = (
                 self.earthdata_secret_arn
+            )
+        if self.allowed_url_prefixes:
+            self.additional_env["TITILER_MULTIDIM_ALLOWED_URL_PREFIXES"] = (
+                self.allowed_url_prefixes
             )

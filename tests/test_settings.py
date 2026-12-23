@@ -66,3 +66,30 @@ def test_allowed_url_prefixes_parses_csv(monkeypatch):
         "TITILER_MULTIDIM_ALLOWED_URL_PREFIXES", "s3://bucket/a/, s3://bucket/b/ ,"
     )
     assert make_settings().allowed_url_prefixes == ["s3://bucket/a/", "s3://bucket/b/"]
+
+
+def test_app_settings_forward_allowed_url_prefixes():
+    from titiler.multidim.settings import AppSettings
+
+    settings = AppSettings(
+        _env_file=None,
+        reader_role_arn="arn:aws:iam::123456789012:role/reader",
+        allowed_url_prefixes="s3://bucket/a/,s3://bucket/b/",
+    )
+    assert (
+        settings.additional_env["TITILER_MULTIDIM_ALLOWED_URL_PREFIXES"]
+        == "s3://bucket/a/,s3://bucket/b/"
+    )
+
+
+def test_app_settings_allowed_url_prefixes_unset_or_empty(monkeypatch):
+    # an unset GitHub variable reaches the CDK step as an empty string
+    from titiler.multidim.settings import AppSettings
+
+    arn = "arn:aws:iam::123456789012:role/reader"
+    unset = AppSettings(_env_file=None, reader_role_arn=arn)
+    assert "TITILER_MULTIDIM_ALLOWED_URL_PREFIXES" not in unset.additional_env
+
+    monkeypatch.setenv("TITILER_MULTIDIM_ALLOWED_URL_PREFIXES", "")
+    empty = AppSettings(_env_file=None, reader_role_arn=arn)
+    assert "TITILER_MULTIDIM_ALLOWED_URL_PREFIXES" not in empty.additional_env

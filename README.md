@@ -121,6 +121,18 @@ curl -G "$API_URL/tiles/WebMercatorQuad/4/3/6.png" \
   --data-urlencode "rescale=0,2e16" --data-urlencode "colormap_name=worldview_rainbow_4"
 ```
 
+## Restricting dataset URLs
+
+By default the service opens any dataset URL a client sends. To restrict it, set `TITILER_MULTIDIM_ALLOWED_URL_PREFIXES` to a comma-separated list of URL prefixes; a request whose `url` is not under one of them is rejected with HTTP 400 before anything is read.
+
+```bash
+export TITILER_MULTIDIM_ALLOWED_URL_PREFIXES="s3://my-bucket/,s3://other-bucket/public/"
+```
+
+For the CDK deployment, set `allowed_url_prefixes` in the stack's `AppSettings` (the same environment variable at synth time); it is forwarded to the Lambda. The dev deployment sets its list in `.github/workflows/deploy-dev.yml`; add a prefix there to serve a new dataset on dev.
+
+This setting covers the dataset URL only. Where an icechunk dataset's virtual chunks may point is controlled separately, below.
+
 ## Authorizing icechunk virtual chunk access
 
 Icechunk datasets can reference "virtual chunks" stored outside the repository (for example NetCDF files in another bucket). Access to those locations is denied unless each container URL prefix is explicitly authorized via the `TITILER_MULTIDIM_AUTHORIZED_CHUNK_ACCESS` setting, a JSON object mapping prefixes to access options:
