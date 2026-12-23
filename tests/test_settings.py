@@ -57,6 +57,29 @@ def test_app_settings_secret_arn_defaults_off():
     assert "TITILER_MULTIDIM_EARTHDATA_SECRET_ARN" not in settings.additional_env
 
 
+def test_app_settings_forward_max_decompress_bytes():
+    from titiler.multidim.settings import AppSettings
+
+    settings = AppSettings(
+        _env_file=None,
+        reader_role_arn="arn:aws:iam::123456789012:role/reader",
+        max_decompress_bytes=536870912,
+    )
+    assert settings.additional_env["NUMCODECS_MAX_DECOMPRESS_BYTES"] == "536870912"
+
+
+def test_app_settings_max_decompress_bytes_defaults_off():
+    # numcodecs refuses to import when the variable is set to an empty
+    # string, so it must be absent, not empty, when no limit is configured
+    from titiler.multidim.settings import AppSettings
+
+    settings = AppSettings(
+        _env_file=None,
+        reader_role_arn="arn:aws:iam::123456789012:role/reader",
+    )
+    assert "NUMCODECS_MAX_DECOMPRESS_BYTES" not in settings.additional_env
+
+
 def test_allowed_url_prefixes_defaults_open():
     assert make_settings().allowed_url_prefixes == []
 

@@ -88,6 +88,15 @@ class AppSettings(BaseSettings):
         le=10240,
         description="Lambda memory size in MB",
     )
+    max_decompress_bytes: int | None = Field(
+        None,
+        gt=0,
+        description=(
+            "Largest output, in bytes, that decoding one Blosc, Zstd or LZ4 "
+            "buffer with numcodecs may produce. Forwarded to the Lambda as "
+            "NUMCODECS_MAX_DECOMPRESS_BYTES; unset means no limit."
+        ),
+    )
     telemetry_enabled: bool = False
     max_concurrent: int | None = None
     alarm_email: str | None = ""
@@ -117,6 +126,10 @@ class AppSettings(BaseSettings):
         if self.authorized_chunk_access:
             self.additional_env["TITILER_MULTIDIM_AUTHORIZED_CHUNK_ACCESS"] = (
                 self.authorized_chunk_access
+            )
+        if self.max_decompress_bytes:
+            self.additional_env["NUMCODECS_MAX_DECOMPRESS_BYTES"] = str(
+                self.max_decompress_bytes
             )
         if self.earthdata_secret_arn:
             self.additional_env["TITILER_MULTIDIM_EARTHDATA_SECRET_ARN"] = (

@@ -198,6 +198,22 @@ For the CDK deployment, set `earthdata_secret_arn` in the stack's
 
 [earthaccess-auth]: https://github.com/earthaccess-dev/earthaccess-auth
 
+## Limiting decompressed chunk size
+
+A few kilobytes of compressed data can decode to a very large array. Set `NUMCODECS_MAX_DECOMPRESS_BYTES` (numcodecs 0.18.0 or later) to cap the output, in bytes, of one Blosc, Zstd or LZ4 decode in numcodecs; a larger chunk fails the request instead of exhausting memory.
+
+```bash
+export NUMCODECS_MAX_DECOMPRESS_BYTES=536870912  # 512 MiB
+```
+
+For the CDK deployment, set `max_decompress_bytes` in the stack's `AppSettings` (`TITILER_MULTIDIM_MAX_DECOMPRESS_BYTES` at synth time); it is forwarded to the Lambda. Leave it unset for no limit: numcodecs refuses to import when the variable is set to an empty string.
+
+Notes:
+
+- Choose a value well below the function memory and above the largest decoded chunk you serve. Decoding can use about twice the limit.
+- The limit applies to Blosc chunks in Zarr formats 2 and 3. It does not apply to gzip, zlib, bz2 or LZMA, nor to Zarr format 3 arrays compressed with the `zstd` codec. Zarr-Python 3.5.0 separately refuses a chunk that decompresses to more than the array metadata allows.
+- This is a mitigation and does not make it safe to read untrusted data.
+
 ## Development
 
 Tests use data generated locally by using `tests/fixtures/generate_test_*.py` scripts.
