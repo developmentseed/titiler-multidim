@@ -44,7 +44,8 @@ jobs:
         s3://nasa-waterinsight/virtual-zarr-store/,
         s3://airquality-data-store-develop/tempo/,
         s3://airquality-data-store-develop/naqfc/,
-        s3://mur-sst/zarr-v1/
+        s3://mur-sst/zarr-v1/,
+        s3://us-west-2.opendata.source.coop/pangeo/tempo-virtual-icechunk
 
     steps:
       - name: Determine branch to deploy
