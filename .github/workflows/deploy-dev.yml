@@ -36,6 +36,16 @@ jobs:
       # needs no redeploy; the reader role must allow
       # secretsmanager:GetSecretValue on it.
       TITILER_MULTIDIM_EARTHDATA_SECRET_ARN: ${{ vars.EARTHDATA_SECRET_ARN }}
+      # URL prefixes datasets may be opened from; any other url is refused.
+      # They must cover the stores scripts/test_deployment.py requests, or the
+      # smoke test fails. To serve a new dataset on dev, add its prefix here.
+      TITILER_MULTIDIM_ALLOWED_URL_PREFIXES: >-
+        s3://nasa-eodc-public/icechunk/,
+        s3://nasa-waterinsight/virtual-zarr-store/,
+        s3://airquality-data-store-develop/tempo/,
+        s3://airquality-data-store-develop/naqfc/,
+        s3://mur-sst/zarr-v1/,
+        s3://us-west-2.opendata.source.coop/pangeo/tempo-virtual-icechunk
 
     steps:
       - name: Determine branch to deploy
