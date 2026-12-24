@@ -4,6 +4,20 @@
 
 * nothing
 
+## [0.12.0](https://github.com/developmentseed/titiler-multidim/compare/v0.11.1...v0.12.0) (2026-12-24)
+
+
+### Features
+
+* add gpm imerg to dev deployment access ([#239](https://github.com/developmentseed/titiler-multidim/issues/239)) ([37c78e8](https://github.com/developmentseed/titiler-multidim/commit/37c78e87c322a4d51e5cd8128897eda7da92371a))
+* **deploy:** cap decompressed chunk size in the Lambda ([#248](https://github.com/developmentseed/titiler-multidim/issues/248)) ([008a8ab](https://github.com/developmentseed/titiler-multidim/commit/008a8abc7b903e10a7df6221f387499192227777))
+* **deploy:** forward the dataset URL allowlist to the Lambda ([#250](https://github.com/developmentseed/titiler-multidim/issues/250)) ([619599f](https://github.com/developmentseed/titiler-multidim/commit/619599fc7f9e3badf6aebb9e7c410fa8c216e189))
+
+
+### Bug Fixes
+
+* **deps:** require zarr&gt;=3.5.0 and numcodecs&gt;=0.18.0 ([#247](https://github.com/developmentseed/titiler-multidim/issues/247)) ([7a24cfd](https://github.com/developmentseed/titiler-multidim/commit/7a24cfdd40be862798a3816aad929fb5f6cbd626))
+
 ## [0.11.1](https://github.com/developmentseed/titiler-multidim/compare/v0.11.0...v0.11.1) (2026-12-01)
 
 
