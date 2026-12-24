@@ -44,7 +44,8 @@ dependencies = [
     "rioxarray",
     "s3fs",
     "xarray>=2025.10.1",
-    "zarr>=3.2.0",
+    "zarr>=3.5.0",
+    "numcodecs>=0.18.0",
     "gribberish[zarr]>=1.7.0",
 ]
 
@@ -146,7 +147,9 @@ explicit_package_bases = true
 [tool.uv]
 exclude-newer = "1 week"
 
-exclude-newer-package = { numcodecs = false, certifi = false }
+# zarr 3.5.0 and numcodecs 0.18.0 are security releases; drop `zarr = false`
+# once 3.5.0 is older than the cooldown (after 2026-12-30).
+exclude-newer-package = { numcodecs = false, certifi = false, zarr = false }
 
 
 [build-system]
